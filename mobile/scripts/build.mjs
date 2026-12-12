@@ -1,0 +1,6 @@
+import{readFile,mkdir,writeFile,readdir,rm}from'node:fs/promises';
+import path from'node:path';
+import './vendor.mjs';
+const types={'.html':'text/html; charset=utf-8','.js':'application/javascript; charset=utf-8','.css':'text/css; charset=utf-8','.svg':'image/svg+xml','.png':'image/png','.webmanifest':'application/manifest+json','.txt':'text/plain; charset=utf-8'};
+const assets={};async function walk(dir,prefix=''){for(const ent of await readdir(dir,{withFileTypes:true})){const rel=prefix+ent.name;if(ent.isDirectory())await walk(path.join(dir,ent.name),rel+'/');else assets['/'+rel]={type:types[path.extname(rel)]||'application/octet-stream',data:(await readFile(path.join(dir,ent.name))).toString('base64')}}}await walk('public');
+await rm('dist',{recursive:true,force:true});await mkdir('dist/server',{recursive:true});await mkdir('dist/.openai',{recursive:true});const src=await readFile('worker/index.js','utf8');await writeFile('dist/server/index.js',src.replace('/* EMBEDDED_ASSETS */ {}',JSON.stringify(assets)));try{await writeFile('dist/.openai/hosting.json',await readFile('.openai/hosting.json'))}catch(e){if(e.code!=='ENOENT')throw e}console.log('Built Worker with '+Object.keys(assets).length+' assets.');

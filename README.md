@@ -372,3 +372,8 @@ Third-party code keeps its own license (all notices are collected in
 (their licenses are listed in `Cargo.lock` / on crates.io), the AI models
 AmberSight downloads (each with its own license, named where it is set up),
 and ffmpeg (see above).
+
+
+## Mobile app and hosted live relay
+
+The separate [`mobile/`](mobile/README.md) app uses AmberSight's visual style and a private hosted HTTP/HTTPS relay for Reolink NVR login and main-stream HTTP-FLV live view. It displays decoded video resolution and offers an explicit manual substream option. It does not record footage or change the Ubuntu recorder. Runtime NVR endpoints and encryption keys are configured outside GitHub. See the mobile README for build, security and current feature limits.

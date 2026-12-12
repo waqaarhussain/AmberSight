@@ -1,0 +1,7 @@
+node_modules/
+dist/
+outputs/
+.env
+.env.*
+!.env.example
+public/vendor/mpegts.js

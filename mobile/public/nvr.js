@@ -1,0 +1,44 @@
+export class NvrError extends Error { constructor(kind,message){super(message);this.kind=kind;} }
+export function addressURL(raw,protocol,port){
+ if(!['http','https'].includes(protocol))throw new NvrError('address','Use HTTP or HTTPS.');
+ const full=/^https?:\/\//i.test(raw.trim());let u;try{u=new URL(full?raw.trim():`${protocol}://${raw.trim()}`)}catch{throw new NvrError('address','Enter a valid NVR IP or DDNS hostname.');}
+ if(!['http:','https:'].includes(u.protocol)||u.username||u.password||u.pathname!=='/'||u.search||u.hash)throw new NvrError('address','Use an HTTP(S) hostname or IP, without credentials or a path.');
+ if(!full){if(!Number.isInteger(+port)||+port<1||+port>65535)throw new NvrError('address','Port must be between 1 and 65535.');u.port=String(port)}return u.origin;
+}
+export class NvrClient{
+ constructor(base,user,password,fetcher=fetch){this.base=base;this.user=user;this.password=password;this.token='';this.fetcher=fetcher;this.controllers=new Set();this.rtmpPort=1935;this.closed=false;}
+ async request(cmd,param={},auth=true){
+  if(this.closed)throw new NvrError('cancelled','Connection closed.');
+  const url=new URL('/cgi-bin/api.cgi',this.base);url.searchParams.set('cmd',cmd);if(auth){if(!this.token)throw new NvrError('auth','Connect to the NVR first.');url.searchParams.set('token',this.token)}
+  const ctrl=new AbortController();this.controllers.add(ctrl);const timeout=setTimeout(()=>ctrl.abort(),12000);
+  try{const res=await this.fetcher(url.toString(),{method:'POST',mode:'cors',credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer',headers:{'Content-Type':'text/plain;charset=UTF-8'},body:JSON.stringify([{cmd,action:0,param}]),signal:ctrl.signal});
+   if(!res.ok)throw new NvrError('http',`NVR HTTP response: ${res.status}.`);
+   let data;try{data=await res.json()}catch{throw new NvrError('format','The address responded, but not with Reolink API JSON. Check the address and port.');}
+   if(!Array.isArray(data)||!data[0]||typeof data[0].code!=='number')throw new NvrError('format','The response is not a recognised Reolink API response.');
+   if(data[0].code!==0){const code=Number(data[0].error?.rspCode);throw new NvrError('api',`${cmd==='Login'?'NVR rejected the login':'NVR rejected '+cmd}${Number.isFinite(code)?' (code '+code+')':''}.`)}return data[0].value||{};
+  }catch(e){if(e instanceof NvrError)throw e;if(this.closed)throw new NvrError('cancelled','Connection closed.');if(e.name==='AbortError')throw new NvrError('timeout','No readable response within 12 seconds. This could be connectivity or a browser restriction.');throw new NvrError('network','The browser could not read the NVR response. Possible causes: cross-origin rules (CORS), certificate trust, local network access, HTTP blocking, or an unreachable address.');}
+  finally{clearTimeout(timeout);this.controllers.delete(ctrl)}
+ }
+ async login(){const r=await this.request('Login',{User:{Version:'0',userName:this.user,password:this.password}},false);if(!r.Token?.name)throw new NvrError('format','Login response contained no session token.');this.token=r.Token.name;return r;}
+ async snapshot(channel,stream='main'){
+  if(this.closed||!this.token)throw new NvrError('auth','Connect to the NVR first.');const u=new URL('/cgi-bin/api.cgi',this.base);u.search=new URLSearchParams({cmd:'Snap',channel:String(channel),snapType:stream,token:this.token,rs:String(Date.now())});
+  const ctrl=new AbortController();this.controllers.add(ctrl);const t=setTimeout(()=>ctrl.abort(),12000);try{const r=await this.fetcher(u.toString(),{signal:ctrl.signal,mode:'cors',credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'});if(!r.ok||!r.headers.get('content-type')?.startsWith('image/'))throw new NvrError('snapshot','No snapshot image returned by the NVR.');return await r.blob()}catch(e){if(e instanceof NvrError)throw e;throw new NvrError('snapshot','Snapshot could not be read. Check browser permissions, HTTPS trust and NVR snapshot support.')}finally{clearTimeout(t);this.controllers.delete(ctrl)}
+ }
+ flvURL(channel,stream,filename){
+  if(this.closed||!this.token)throw new NvrError('auth','Connect to the NVR first.');
+  // Upstream Reolink FLV uses user/password rather than the CGI token.
+  const u=new URL('/flv',this.base);u.search=new URLSearchParams({port:String(this.rtmpPort),app:'bcs',stream:filename?'playback.bcs':`channel${channel}_${stream}.bcs`,...(filename?{channel:String(channel),type:stream==='main'?'0':'1',start:filename,seek:'0'}:{}),user:this.user,password:this.password});return u.toString();
+ }
+ close(){this.closed=true;this.controllers.forEach(c=>c.abort());this.controllers.clear();this.token='';this.user='';this.password='';}
+}
+
+export class RelayNvrClient{
+ constructor(base,user,password,fetcher=fetch){this.base=base;this.user=user;this.password=password;this.fetcher=fetcher;this.token='';this.rtmpPort=1935;this.closed=false;this.controllers=new Set();this.isRelay=true;}
+ async call(path,body){if(this.closed)throw new NvrError('cancelled','Connection closed.');const c=new AbortController();this.controllers.add(c);const timer=setTimeout(()=>c.abort(),20000);try{const r=await this.fetcher(path,{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',headers:{'Content-Type':'application/json',...(this.token?{'X-NVR-Session':this.token}:{})},body:JSON.stringify(body),signal:c.signal});let data;try{data=await r.json()}catch{throw new NvrError('relay','The site returned a non-JSON response. Refresh and sign in with ChatGPT again.')}if(!r.ok)throw new NvrError(data.kind||'relay',data.error||'Relay request failed.');return data}catch(e){if(e instanceof NvrError)throw e;throw new NvrError('relay',e.name==='AbortError'?'The relay request timed out.':'Could not contact the hosted relay. Check your internet connection.')}finally{clearTimeout(timer);this.controllers.delete(c)}}
+ async login(){try{const d=await this.call('/api/relay/login',{username:this.user,password:this.password});if(!d.authenticated||!d.session)throw new NvrError('format','The relay returned no authenticated NVR session.');this.token=d.session;this.expiresAt=d.expiresAt;return d}finally{this.user='';this.password=''}}
+ async request(cmd,param={}){if(!this.token)throw new NvrError('auth','Connect to the NVR first.');return(await this.call('/api/relay/command',{cmd,param})).value}
+ async snapshot(channel,stream='main'){if(!this.token||this.closed)throw new NvrError('auth','Connect to the NVR first.');const c=new AbortController();this.controllers.add(c);const t=setTimeout(()=>c.abort(),15000);try{const r=await this.fetcher('/api/relay/snapshot?'+new URLSearchParams({channel,stream}),{credentials:'same-origin',cache:'no-store',headers:{'X-NVR-Session':this.token},signal:c.signal});if(!r.ok){let data={};try{data=await r.json()}catch{}throw new NvrError('snapshot',data.error||'The snapshot request failed.')}return await r.blob()}finally{clearTimeout(t);this.controllers.delete(c)}}
+ flvURL(channel,stream,filename){if(!this.token||this.closed)throw new NvrError('auth','Connect to the NVR first.');return '/api/relay/stream?'+new URLSearchParams({channel,stream,rtmpPort:this.rtmpPort,...(filename?{recording:filename}:{})})}
+ mediaHeaders(){return{'X-NVR-Session':this.token}}
+ close(){const token=this.token;this.closed=true;this.controllers.forEach(c=>c.abort());this.controllers.clear();this.token='';this.user='';this.password='';if(token)this.fetcher('/api/relay/logout',{method:'POST',credentials:'same-origin',headers:{'X-NVR-Session':token},keepalive:true}).catch(()=>{})}
+}

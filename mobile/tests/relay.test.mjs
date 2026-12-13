@@ -185,8 +185,9 @@ test('a time jump uses the web console Playback parameters with the relay sessio
    cmd:'Playback',channel:'0',start:'20261213000000',type:'1',seek:'605',
    playbackTime:'20261213000000',token:'upstream-token'
   });
-  return new Response('MP4 fixture',{headers:{'Content-Type':'video/mp4'}});
+  return new Response('FLV fixture',{headers:{'Content-Type':'application/octet-stream'}});
  });
  assert.equal(media.status,200);
- assert.equal(await media.text(),'MP4 fixture');
+ assert.equal(media.headers.get('Content-Type'),'video/x-flv');
+ assert.equal(await media.text(),'FLV fixture');
 });

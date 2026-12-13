@@ -145,8 +145,21 @@ async function refreshChannels(){
 setInterval(()=>{
  if((activeTab==='cameras'||activeTab==='recordings')&&!document.hidden)void refreshChannels();
 },45000);
-document.addEventListener('visibilitychange',()=>{
- if(!document.hidden&&(activeTab==='cameras'||activeTab==='recordings'))void refreshChannels();
+let hiddenAt = document.hidden ? Date.now() : null;
+document.addEventListener('visibilitychange',async()=>{
+ if(document.hidden){
+  hiddenAt=Date.now();
+  return;
+ }
+ const away=hiddenAt===null?0:Date.now()-hiddenAt;
+ hiddenAt=null;
+ if(activeTab!=='cameras'&&activeTab!=='recordings')return;
+ const previousClient=client;
+ const previousChannels=channels;
+ await refreshChannels();
+ if(away>=30000&&!document.hidden&&activeTab==='cameras'&&client===previousClient&&channels===previousChannels&&channels.length){
+  liveGrid.resume();
+ }
 });
 function renderCameras(){
  const selector = $('#record-camera');

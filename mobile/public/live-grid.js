@@ -3,6 +3,7 @@ const STALL_TIMEOUT = 12000;
 const AUTO_BALANCED_TIMEOUT = 10000;
 const RECOVERY_DELAYS = [1000, 3000];
 const STABLE_PLAYBACK = 30000;
+const LIVE_CHECK_INTERVAL = 2000;
 
 function mediaMessage(type, detail, features) {
   if (type === 'MediaError') {
@@ -119,6 +120,7 @@ export function createLiveGrid(container, report) {
     quality.setAttribute('aria-label', name + ' stream quality');
     let player;
     let timeout;
+    let liveCheck;
     let probe;
     let run = 0;
     let hasVideo = false;
@@ -137,7 +139,8 @@ export function createLiveGrid(container, report) {
     function stop() {
       run++;
       clearTimeout(timeout);
-      timeout = undefined;
+      clearInterval(liveCheck);
+      timeout = liveCheck = undefined;
       probe?.abort();
       probe = undefined;
       video.onplaying = video.onwaiting = video.onstalled = video.onerror = null;
@@ -208,7 +211,12 @@ export function createLiveGrid(container, report) {
           referrerPolicy: client.isRelay ? 'same-origin' : 'no-referrer',
         }, {
           enableWorker: false, enableStashBuffer: false, lazyLoad: false,
-          autoCleanupSourceBuffer: true, headers: client.mediaHeaders?.() || {},
+          autoCleanupSourceBuffer: true,
+          liveBufferLatencyChasing: true,
+          liveBufferLatencyChasingOnPaused: true,
+          liveBufferLatencyMaxLatency: 3,
+          liveBufferLatencyMinRemain: 1,
+          headers: client.mediaHeaders?.() || {},
         });
         player.on(engine.Events.ERROR, (type, detail, info) => {
           void fail(mediaMessage(type, detail, features), type === 'NetworkError', info?.code);
@@ -216,14 +224,32 @@ export function createLiveGrid(container, report) {
         if (engine.Events.LOADING_COMPLETE) {
           player.on(engine.Events.LOADING_COMPLETE, () => void fail('The live feed ended.', true));
         }
+        let lastProgress = Date.now();
         video.onplaying = () => {
-          if (!hasVideo) playingSince = Date.now();
+          lastProgress = Date.now();
+          if (!hasVideo) playingSince = lastProgress;
           clearTimeout(timeout);
           timeout = undefined;
           hasVideo = true;
           feed.classList.add('has-video');
           show('playing', profileName + ' · ' + video.videoWidth + ' × ' + video.videoHeight);
         };
+        let lastTime = 0;
+        let lastFrames = null;
+        liveCheck = setInterval(() => {
+          if (!hasVideo || attempt !== run) return;
+          const time = video.currentTime;
+          const frames = video.getVideoPlaybackQuality?.().totalVideoFrames ?? null;
+          const progressed = frames !== null && lastFrames !== null && frames > 0
+            ? frames !== lastFrames : time !== lastTime;
+          lastFrames = frames;
+          lastTime = time;
+          if (document.hidden || video.seeking || progressed) {
+            lastProgress = Date.now();
+            return;
+          }
+          if (Date.now() - lastProgress >= STALL_TIMEOUT) void fail('The live picture stopped advancing.', true);
+        }, LIVE_CHECK_INTERVAL);
         video.onwaiting = video.onstalled = () => {
           if (!hasVideo || timeout) return;
           show('buffering', 'Buffering ' + profileName + '…');

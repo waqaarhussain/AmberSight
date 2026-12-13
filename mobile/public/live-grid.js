@@ -147,7 +147,7 @@ export function createLiveGrid(container, report) {
       }
     }
 
-    function start(profile = quality.value === 'auto' ? 'ext' : quality.value, fallback = false) {
+    function start(profile = quality.value === 'auto' ? 'ext' : quality.value) {
       stop();
       retry.textContent = 'Retry';
       retry.onclick = () => start();
@@ -156,7 +156,7 @@ export function createLiveGrid(container, report) {
       const wait = quality.value === 'auto' && profile === 'ext' ? AUTO_BALANCED_TIMEOUT : STARTUP_TIMEOUT;
       const engine = globalThis.mpegts;
       const features = engine?.getFeatureList();
-      show('connecting', fallback ? 'Balanced unavailable. Opening Fluent…' : 'Opening ' + profileName + '…');
+      show('connecting', 'Opening ' + profileName + '…');
       if (!features?.mseLivePlayback) {
         show('error', 'This browser cannot play live HTTP-FLV in AmberSight.');
         return;
@@ -165,7 +165,7 @@ export function createLiveGrid(container, report) {
       const fail = async (message, inspectRelay = false, statusCode) => {
         if (attempt !== run) return;
         if (quality.value === 'auto' && profile === 'ext' && statusCode !== 401 && statusCode !== 403) {
-          start('sub', true);
+          start('sub');
           return;
         }
         stop();
@@ -205,7 +205,7 @@ export function createLiveGrid(container, report) {
           timeout = undefined;
           hasVideo = true;
           feed.classList.add('has-video');
-          show('playing', profileName + ' · ' + video.videoWidth + ' × ' + video.videoHeight + (fallback ? ' · Balanced unavailable' : ''));
+          show('playing', profileName + ' · ' + video.videoWidth + ' × ' + video.videoHeight);
         };
         video.onwaiting = video.onstalled = () => {
           if (!hasVideo || timeout) return;

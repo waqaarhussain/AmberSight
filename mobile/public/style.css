@@ -22,10 +22,35 @@ header.app-header{backdrop-filter:none}
 .camera-info .camera-status { margin: 8px 0 0; color: var(--muted); overflow-wrap: anywhere; }
 .camera[data-state="playing"] .camera-status { color: var(--green); }
 .camera[data-state="error"] .camera-status { color: var(--red); }
-.camera:fullscreen, .camera-expanded { display: flex; flex-direction: column; justify-content: center; border: 0; border-radius: 0; background: #090d11; }
+.camera:fullscreen, .camera-expanded { display: block; border: 0; border-radius: 0; background: #090d11; }
 .camera-expanded { position: fixed; inset: 0; z-index: 60; }
-.camera:fullscreen .camera-feed, .camera-expanded .camera-feed { flex: 1; min-height: 0; aspect-ratio: auto; }
-.camera:fullscreen .camera-info, .camera-expanded .camera-info { flex-shrink: 0; padding: 14px max(18px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left)); }
+.camera:is(:fullscreen, .camera-expanded) .camera-feed { width: 100%; height: 100%; aspect-ratio: auto; }
+.camera:is(:fullscreen, .camera-expanded) .camera-info {
+  position: absolute;
+  inset: auto 0 0;
+  display: grid;
+  align-items: end;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  gap: 4px 8px;
+  padding: 24px max(12px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left));
+  background: linear-gradient(transparent, #000e);
+  pointer-events: none;
+}
+.camera:is(:fullscreen, .camera-expanded) .camera-title { display: contents; }
+.camera:is(:fullscreen, .camera-expanded) .camera-title h3 { grid-area: 1 / 1 / 2 / -1; }
+.camera:is(:fullscreen, .camera-expanded) .camera-status { grid-area: 2 / 1; margin: 0; }
+.camera:is(:fullscreen, .camera-expanded) .camera-actions { grid-area: 2 / 2; }
+.camera:is(:fullscreen, .camera-expanded) .expand { grid-area: 2 / 3; }
+.camera:is(:fullscreen, .camera-expanded) .camera-info :is(button, select) {
+  pointer-events: auto;
+  background: #14181edb;
+  border-color: #ffffff50;
+}
+@media (max-width: 600px) {
+  .camera:is(:fullscreen, .camera-expanded) .camera-status { grid-area: 2 / 1 / 3 / -1; }
+  .camera:is(:fullscreen, .camera-expanded) .camera-actions { grid-area: 3 / 1 / 4 / 3; }
+  .camera:is(:fullscreen, .camera-expanded) .expand { grid-area: 3 / 3; }
+}
 .camera-fullscreen-open { overflow: hidden; }
 #recordings #player-panel { margin-top: 18px; }
 @media (max-width: 600px) {

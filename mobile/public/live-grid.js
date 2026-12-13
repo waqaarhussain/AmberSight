@@ -1,9 +1,11 @@
 const STARTUP_TIMEOUT = 32000;
-const STALL_TIMEOUT = 12000;
+const STALL_TIMEOUT = 6000;
 const AUTO_BALANCED_TIMEOUT = 10000;
 const RECOVERY_DELAYS = [1000, 3000];
 const STABLE_PLAYBACK = 30000;
 const LIVE_CHECK_INTERVAL = 2000;
+const MAX_BUFFER_LAG = 4;
+const CATCH_UP_TIMEOUT = 4000;
 
 function mediaMessage(type, detail, features) {
   if (type === 'MediaError') {
@@ -225,30 +227,66 @@ export function createLiveGrid(container, report) {
           player.on(engine.Events.LOADING_COMPLETE, () => void fail('The live feed ended.', true));
         }
         let lastProgress = Date.now();
+        let lastTime = 0;
+        let lastFrames = null;
+        let catchUpAt = null;
+        function revealLivePicture() {
+          feed.classList.add('has-video');
+          show('playing', profileName + ' · ' + video.videoWidth + ' × ' + video.videoHeight);
+        }
         video.onplaying = () => {
           lastProgress = Date.now();
           if (!hasVideo) playingSince = lastProgress;
           clearTimeout(timeout);
           timeout = undefined;
           hasVideo = true;
-          feed.classList.add('has-video');
-          show('playing', profileName + ' · ' + video.videoWidth + ' × ' + video.videoHeight);
+          if (catchUpAt === null) revealLivePicture();
         };
-        let lastTime = 0;
-        let lastFrames = null;
         liveCheck = setInterval(() => {
           if (!hasVideo || attempt !== run) return;
+          const now = Date.now();
           const time = video.currentTime;
           const frames = video.getVideoPlaybackQuality?.().totalVideoFrames ?? null;
           const progressed = frames !== null && lastFrames !== null && frames > 0
             ? frames !== lastFrames : time !== lastTime;
           lastFrames = frames;
           lastTime = time;
-          if (document.hidden || video.seeking || progressed) {
-            lastProgress = Date.now();
+          if (document.hidden) {
+            lastProgress = now;
+            if (catchUpAt !== null) catchUpAt = now;
             return;
           }
-          if (Date.now() - lastProgress >= STALL_TIMEOUT) void fail('The live picture stopped advancing.', true);
+          const buffered = video.buffered;
+          const range = (buffered?.length || 0) - 1;
+          const end = range >= 0 ? buffered.end(range) : time;
+          if (end - time > MAX_BUFFER_LAG) {
+            if (catchUpAt === null) {
+              catchUpAt = now;
+              feed.classList.remove('has-video');
+              show('buffering', 'Catching up to live…');
+              if (!video.seeking) {
+                const target = Math.max(buffered.start(range),end - 1);
+                video.currentTime = target;
+                lastTime = target;
+              }
+            } else if (now - catchUpAt >= CATCH_UP_TIMEOUT) {
+              void fail('Video could not catch up to live.', true);
+            }
+            return;
+          }
+          if (catchUpAt !== null) {
+            if (video.seeking || !progressed) {
+              if (now - catchUpAt >= CATCH_UP_TIMEOUT) void fail('The live picture did not resume after skipping ahead.', true);
+              return;
+            }
+            catchUpAt = null;
+            revealLivePicture();
+          }
+          if (video.seeking || progressed) {
+            lastProgress = now;
+            return;
+          }
+          if (now - lastProgress >= STALL_TIMEOUT) void fail('The live picture stopped advancing.', true);
         }, LIVE_CHECK_INTERVAL);
         video.onwaiting = video.onstalled = () => {
           if (!hasVideo || timeout || document.hidden) return;

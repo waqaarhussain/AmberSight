@@ -223,3 +223,19 @@ test('Playback Cloud lists files and downloads a five-minute clip through its co
  assert.equal(await clip.text(),'video test data');
  assert.deepEqual(seen,['/v1/catalog','/v1/clip']);
 });
+
+test('aborting a live request cancels the upstream body after response headers',async()=>{
+ const session=await login();
+ const controller=new AbortController();
+ const request=new Request(req('/api/relay/stream?channel=0&stream=sub',{session}),{signal:controller.signal});
+ let upstreamCancelled=false;
+ const video=new ReadableStream({
+  start(stream){stream.enqueue(Uint8Array.of(70,76,86));},
+  cancel(){upstreamCancelled=true;}
+ });
+ const response=await relayFetch(request,env,async()=>new Response(video));
+ assert.equal(response.status,200);
+ controller.abort();
+ assert.equal(upstreamCancelled,true);
+ assert.deepEqual(new Uint8Array(await response.arrayBuffer()),Uint8Array.of(70,76,86));
+});

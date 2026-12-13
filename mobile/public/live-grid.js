@@ -180,7 +180,7 @@ export function createLiveGrid(container, report) {
         const failedRun = run;
         if (inspectRelay && statusCode !== 401 && statusCode !== 403 && retryNumber < RECOVERY_DELAYS.length) {
           settleFeed(card);
-          show('reconnecting', 'Reconnecting ' + profileName + '…');
+          show('reconnecting', message + ' Reconnecting ' + profileName + '…');
           timeout = setTimeout(() => {
             if (failedRun === run) start(profile, retryNumber + 1);
           }, RECOVERY_DELAYS[retryNumber]);
@@ -251,7 +251,7 @@ export function createLiveGrid(container, report) {
           if (Date.now() - lastProgress >= STALL_TIMEOUT) void fail('The live picture stopped advancing.', true);
         }, LIVE_CHECK_INTERVAL);
         video.onwaiting = video.onstalled = () => {
-          if (!hasVideo || timeout) return;
+          if (!hasVideo || timeout || document.hidden) return;
           show('buffering', 'Buffering ' + profileName + '…');
           timeout = setTimeout(() => void fail('Video stopped arriving.', true), STALL_TIMEOUT);
         };
@@ -284,6 +284,12 @@ export function createLiveGrid(container, report) {
 
     const camera = {
       card, expand, video, start, stop,
+      bufferStatus() {
+        const ranges = video.buffered;
+        const seconds = ranges?.length ? Math.max(0, ranges.end(ranges.length - 1) - video.currentTime) : null;
+        return 'Channel ' + (cam.channel + 1) + ' · ' + (card.dataset.state || 'waiting') +
+          (seconds===null?'':' · '+seconds.toFixed(1)+'s buffered ahead');
+      },
       updateAudioControl() { audio.disabled = !hasVideo; },
       mute() { video.muted = true; audio.textContent = 'Unmute'; },
     };
@@ -318,6 +324,7 @@ export function createLiveGrid(container, report) {
         camera.start();
       });
     },
+    bufferStatus() { return cameras.map(camera => camera.bufferStatus()); },
     pause() {
       pendingFeeds = null;
       container.classList.remove('awaiting-feeds');

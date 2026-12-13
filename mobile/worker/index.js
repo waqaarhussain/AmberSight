@@ -62,15 +62,23 @@ function quality(value){if(!['main','sub'].includes(value))throw new RelayError(
 function validateTime(t){if(!t||!['year','mon','day','hour','min','sec'].every(k=>Number.isInteger(t[k])))throw new RelayError(400,'Invalid recording time.');if(t.year<2000||t.year>2200||t.mon<1||t.mon>12||t.day<1||t.day>31||t.hour<0||t.hour>23||t.min<0||t.min>59||t.sec<0||t.sec>59)throw new RelayError(400,'Invalid recording time.');return{year:t.year,mon:t.mon,day:t.day,hour:t.hour,min:t.min,sec:t.sec}}
 async function openFlv(url,stream,signal,fetcher){
  const response=await upstream(url.toString(),{headers:{Accept:'video/x-flv,*/*'},signal},fetcher,15000);
- return streamFlv(response,stream);
+ return streamFlv(response,stream,signal);
 }
-async function streamFlv(response,stream){
+async function streamFlv(response,stream,signal){
  if(!response.ok){
   await response.body?.cancel();
   throw new RelayError(502,'NVR video endpoint returned HTTP '+response.status+'.','stream');
  }
  const reader=response.body?.getReader();
  if(!reader)throw new RelayError(502,'NVR returned no video data.','stream');
+ const detach=()=>signal?.removeEventListener('abort',abort);
+ const cancel=reason=>{
+  detach();
+  return reader.cancel(reason);
+ };
+ function abort(){void cancel().catch(()=>{});}
+ if(signal?.aborted)abort();
+ else signal?.addEventListener('abort',abort,{once:true});
  async function readPrefix(){
   const chunks=[];
   let length=0;
@@ -92,13 +100,13 @@ async function streamFlv(response,stream){
    timer=setTimeout(()=>reject(new RelayError(504,'NVR returned no video bytes within 15 seconds.','stream-timeout')),15000);
   })]);
  }catch(error){
-  await reader.cancel().catch(()=>{});
+  await cancel().catch(()=>{});
   throw error;
  }finally{
   clearTimeout(timer);
  }
  if(prefix[0]!==70||prefix[1]!==76||prefix[2]!==86){
-  await reader.cancel();
+  await cancel();
   if(!stream)throw new RelayError(502,'The NVR time jump did not return FLV video.','recording');
   throw new RelayError(502,'NVR did not return an FLV feed for this stream.','stream');
  }
@@ -107,13 +115,14 @@ async function streamFlv(response,stream){
   async pull(controller){
    try{
     const part=await reader.read();
-    if(part.done)controller.close();
+    if(part.done){detach();controller.close();}
     else controller.enqueue(part.value);
    }catch{
+    detach();
     controller.error(new Error('NVR stream interrupted.'));
    }
   },
-  cancel(reason){return reader.cancel(reason)}
+  cancel
  });
  return new Response(body,{headers:{'Content-Type':'video/x-flv','Cache-Control':'no-store, no-transform','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Accel-Buffering':'no',...(stream?{'X-AmberSight-Stream':stream}:{})}});
 }
@@ -144,7 +153,7 @@ async function serveRecording(request,url,env,fetcher){
   await remote.body?.cancel();
   throw new RelayError(502,'NVR '+(media.seek?'time jump':'recording download')+' returned HTTP '+remote.status+'.','recording');
  }
- if(media.seek)return streamFlv(remote,null);
+ if(media.seek)return streamFlv(remote,null,request.signal);
  const type=remote.headers.get('Content-Type')?.split(';')[0].trim();
  if(!remote.body||!['video/mp4','application/octet-stream'].includes(type)||(remote.status===206&&!contentRange)){
   await remote.body?.cancel();

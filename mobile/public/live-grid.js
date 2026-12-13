@@ -4,6 +4,7 @@ const STARTUP_TIMEOUT = 32000;
 const STALL_TIMEOUT = 6000;
 const AUTO_BALANCED_TIMEOUT = 10000;
 const RECOVERY_DELAYS = [1000, 3000];
+const REACHABLE_RETRY_DELAY = 10000;
 const STABLE_PLAYBACK = 30000;
 const LIVE_CHECK_INTERVAL = 2000;
 const MAX_BUFFER_LAG = 4;
@@ -37,7 +38,7 @@ async function describeRelayFailure(url, client, signal) {
   }
   if (!response.ok) return 'The hosted video request failed (HTTP ' + response.status + ').';
   if (!type.startsWith('video/x-flv')) return 'The hosted site did not return an FLV video response.';
-  return 'The feed is reachable again. Select Retry to reconnect.';
+  return null;
 }
 
 export function createLiveGrid(container, report) {
@@ -235,7 +236,17 @@ export function createLiveGrid(container, report) {
         const deadline = setTimeout(() => controller.abort(), STARTUP_TIMEOUT);
         try {
           const details = await describeRelayFailure(url, client, controller.signal);
-          if (run === failedRun) show('error', profileName + ' · ' + details);
+          if (run !== failedRun) return;
+          if (details !== null) {
+            show('error', profileName + ' · ' + details);
+            return;
+          }
+          show('reconnecting', profileName + ' · Feed reachable. Reconnecting…');
+          // Use a fresh player. The diagnostic response is cancelled and never played.
+          const delay = retryNumber === RECOVERY_DELAYS.length ? RECOVERY_DELAYS[0] : REACHABLE_RETRY_DELAY;
+          timeout = setTimeout(() => {
+            if (run === failedRun) void start(profile, RECOVERY_DELAYS.length + 1, renewed);
+          }, delay);
         } catch (error) {
           if (run !== failedRun) return;
           if (error.kind === 'session' && !renewed) await recoverSession(failedRun);

@@ -65,10 +65,28 @@ export class RelayNvrClient{
    this.controllers.delete(controller);
   }
  }
- async login(){try{const d=await this.call('/api/relay/login',{username:this.user,password:this.password});if(!d.authenticated||!d.session)throw new NvrError('format','The relay returned no authenticated NVR session.');this.token=d.session;this.expiresAt=d.expiresAt;return d}finally{this.user='';this.password=''}}
+ acceptSession(data){
+  if(!data.authenticated||!data.session)throw new NvrError('format','The relay returned no authenticated NVR session.');
+  this.token=data.session;
+  this.expiresAt=data.expiresAt;
+  return data;
+ }
+ async login(remember=false){
+  try{
+   return this.acceptSession(await this.call('/api/relay/login',{username:this.user,password:this.password,remember}));
+  }finally{
+   this.user='';
+   this.password='';
+  }
+ }
+ async restore(){
+  const data=await this.call('/api/relay/restore',{});
+  return data.authenticated===false?null:this.acceptSession(data);
+ }
+ async forget(){return this.call('/api/relay/logout',{});}
  async request(cmd,param={}){if(!this.token)throw new NvrError('auth','Connect to the NVR first.');return(await this.call('/api/relay/command',{cmd,param})).value}
  async snapshot(channel,stream='main'){if(!this.token||this.closed)throw new NvrError('auth','Connect to the NVR first.');const c=new AbortController();this.controllers.add(c);const t=setTimeout(()=>c.abort(),15000);try{const r=await this.fetcher('/api/relay/snapshot?'+new URLSearchParams({channel,stream}),{credentials:'same-origin',cache:'no-store',headers:{'X-NVR-Session':this.token},signal:c.signal});if(!r.ok){let data={};try{data=await r.json()}catch{}throw new NvrError('snapshot',data.error||'The snapshot request failed.')}return await r.blob()}finally{clearTimeout(t);this.controllers.delete(c)}}
  flvURL(channel,stream,filename,start){if(!this.token||this.closed)throw new NvrError('auth','Connect to the NVR first.');return '/api/relay/stream?'+new URLSearchParams({channel,stream,rtmpPort:this.rtmpPort,...(filename?{recording:filename}:{}),...(start?{start}:{})})}
  mediaHeaders(){return{'X-NVR-Session':this.token}}
- close(){const token=this.token;this.closed=true;this.controllers.forEach(c=>c.abort());this.controllers.clear();this.token='';this.user='';this.password='';if(token)this.fetcher('/api/relay/logout',{method:'POST',mode:'same-origin',credentials:'same-origin',referrerPolicy:'same-origin',redirect:'manual',headers:{'X-NVR-Session':token},keepalive:true}).catch(()=>{})}
+ close(){this.closed=true;this.controllers.forEach(c=>c.abort());this.controllers.clear();this.token='';this.user='';this.password='';}
 }

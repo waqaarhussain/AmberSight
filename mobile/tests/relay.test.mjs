@@ -76,3 +76,41 @@ test('NVR playback retries older firmware using the original filename', async ()
  assert.deepEqual(attempts,[['20261212221500',true],['20261212221500',false],[recording,false]]);
  assert.equal(await response.text(),'FLV archive');
 });
+
+test('a new tab can restore a remembered connection and Disconnect expires its cookie', async () => {
+ const logins=[];
+ const nvr=async(address,options)=>{
+  const [{cmd,param}]=JSON.parse(options.body);
+  if(cmd==='Login'){
+   logins.push(param.User);
+   return apiResponse({Token:{name:'upstream-token-'+logins.length}});
+  }
+  assert.equal(cmd,'Logout');
+  assert.equal(new URL(address).searchParams.get('token'),'upstream-token-2');
+  return apiResponse({});
+ };
+ const first=await relayFetch(req('/api/relay/login',{method:'POST',body:{username:'viewer',password:'test-password',remember:true}}),env,nvr);
+ const saved=first.headers.get('Set-Cookie');
+ assert.match(saved,/^__Host-ambersight-nvr=/);
+ assert.match(saved,/Max-Age=2592000; Secure; HttpOnly; SameSite=Strict/);
+ assert.ok(!saved.includes('test-password'));
+ const restore=req('/api/relay/restore',{method:'POST',body:{}});
+ restore.headers.set('Cookie',saved.split(';')[0]);
+ const result=await relayFetch(restore,env,nvr);
+ assert.equal(result.status,200);
+ const restored=await result.json();
+ assert.equal(restored.authenticated,true);
+ assert.equal(logins.length,2);
+ assert.deepEqual(logins[0],logins[1]);
+ const signedOut=await relayFetch(req('/api/relay/logout',{method:'POST',session:restored.session}),env,nvr);
+ assert.match(signedOut.headers.get('Set-Cookie'),/__Host-ambersight-nvr=; Path=\/; Max-Age=0/);
+});
+
+test('a different site identity cannot restore the encrypted NVR login', async () => {
+ const first=await relayFetch(req('/api/relay/login',{method:'POST',body:{username:'viewer',password:'test-password',remember:true}}),env,async()=>apiResponse({Token:{name:'private-upstream-token'}}));
+ const restore=req('/api/relay/restore',{method:'POST',body:{},user:'other-account'});
+ restore.headers.set('Cookie',first.headers.get('Set-Cookie').split(';')[0]);
+ const result=await relayFetch(restore,env,()=>{throw Error('Must not reach NVR')});
+ assert.deepEqual(await result.json(),{authenticated:false});
+ assert.match(result.headers.get('Set-Cookie'),/Max-Age=0/);
+});

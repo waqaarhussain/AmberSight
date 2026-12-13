@@ -2,9 +2,18 @@
 const ASSETS = /* EMBEDDED_ASSETS */ {};
 const encoder=new TextEncoder(),decoder=new TextDecoder();
 const TTL=45*60*1000;
+const REMEMBER_SECONDS=30*24*60*60;
+const REMEMBER_COOKIE='__Host-ambersight-nvr';
 const JSON_HEADERS={'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'};
 class RelayError extends Error{constructor(status,message,kind='relay'){super(message);this.status=status;this.kind=kind}}
-const json=(data,status=200)=>new Response(JSON.stringify(data),{status,headers:JSON_HEADERS});
+const json=(data,status=200,headers={})=>new Response(JSON.stringify(data),{status,headers:{...JSON_HEADERS,...headers}});
+function rememberedCookie(value,maxAge){
+ return {'Set-Cookie':`${REMEMBER_COOKIE}=${value}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Strict`};
+}
+function rememberedValue(request){
+ const prefix=REMEMBER_COOKIE+'=';
+ return (request.headers.get('Cookie')||'').split(';').map(part=>part.trim()).find(part=>part.startsWith(prefix))?.slice(prefix.length);
+}
 function origin(env){let u;try{u=new URL(env.NVR_ORIGIN)}catch{throw new RelayError(503,'The NVR relay is not configured.','config')}if(!['http:','https:'].includes(u.protocol)||u.username||u.password||u.pathname!=='/'||u.search||u.hash)throw new RelayError(503,'The NVR relay configuration is invalid.','config');return u.origin}
 function identity(request){const id=request.headers.get('oai-authenticated-user-id');if(!id)throw new RelayError(401,'Sign in to this private site with ChatGPT first.','identity');return id}
 function checkOrigin(request){const u=new URL(request.url);const supplied=request.headers.get('Origin');if(supplied&&supplied!==u.origin)throw new RelayError(403,'Cross-site requests are not allowed.','origin');const site=request.headers.get('Sec-Fetch-Site');if(site==='cross-site')throw new RelayError(403,'Cross-site requests are not allowed.','origin')}
@@ -12,8 +21,39 @@ async function body(request){const length=Number(request.headers.get('Content-Le
 function b64(bytes){let s='';for(const b of bytes)s+=String.fromCharCode(b);return btoa(s).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'')}
 function unb64(s){if(!/^[A-Za-z0-9_-]+$/.test(s))throw Error();const raw=atob(s.replaceAll('-','+').replaceAll('_','/'));return Uint8Array.from(raw,c=>c.charCodeAt(0))}
 async function key(env){const s=env.NVR_SESSION_SECRET;if(typeof s!=='string'||!/^\w{64}$/.test(s)||!/^[0-9a-f]+$/i.test(s))throw new RelayError(503,'Secure relay sessions are not configured.','config');return crypto.subtle.importKey('raw',Uint8Array.from(s.match(/../g),x=>parseInt(x,16)),{name:'AES-GCM'},false,['encrypt','decrypt'])}
-async function seal(data,env){const iv=crypto.getRandomValues(new Uint8Array(12));const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:encoder.encode('ambersight-nvr-session-v1')},await key(env),encoder.encode(JSON.stringify(data)));return b64(iv)+'.'+b64(new Uint8Array(ct))}
-async function session(request,env){identity(request);const raw=request.headers.get('X-NVR-Session');if(!raw||raw.length>8192)throw new RelayError(401,'Connect to the NVR first.','session');try{const [iv,ct,extra]=raw.split('.');if(extra)throw Error();const decoded=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(iv),additionalData:encoder.encode('ambersight-nvr-session-v1')},await key(env),unb64(ct));const data=JSON.parse(decoder.decode(decoded));if(data.exp<=Date.now()||data.sub!==identity(request)||data.origin!==origin(env)||typeof data.token!=='string')throw Error();return data}catch(e){if(e instanceof RelayError&&e.kind==='config')throw e;throw new RelayError(401,'The NVR session expired or is invalid. Reconnect to continue.','session')}}
+async function seal(data,env,purpose='session'){
+ const iv=crypto.getRandomValues(new Uint8Array(12));
+ const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:encoder.encode(`ambersight-nvr-${purpose}-v1`)},await key(env),encoder.encode(JSON.stringify(data)));
+ return b64(iv)+'.'+b64(new Uint8Array(ct));
+}
+async function unseal(raw,request,env,purpose='session'){
+ if(!raw||raw.length>8192)return null;
+ const encryptionKey=await key(env);
+ const nvrOrigin=origin(env);
+ try{
+  const [iv,ct,extra]=raw.split('.');
+  if(extra!==undefined)return null;
+  const decoded=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(iv),additionalData:encoder.encode(`ambersight-nvr-${purpose}-v1`)},encryptionKey,unb64(ct));
+  const data=JSON.parse(decoder.decode(decoded));
+  if(!Number.isFinite(data.exp)||data.exp<=Date.now()||data.sub!==identity(request)||data.origin!==nvrOrigin)return null;
+  return data;
+ }catch{
+  return null;
+ }
+}
+async function session(request,env){
+ const data=await unseal(request.headers.get('X-NVR-Session'),request,env);
+ if(typeof data?.token!=='string')throw new RelayError(401,'The NVR session expired or is invalid. Reconnect to continue.','session');
+ return data;
+}
+async function authenticate(request,env,username,password,fetcher){
+ const value=await command(env,'Login',{User:{Version:'0',userName:username,password}},null,fetcher);
+ if(!value.Token?.name)throw new RelayError(502,'NVR login returned no session token.','format');
+ const exp=Date.now()+Math.min(TTL,Math.max(60000,Number(value.Token.leaseTime||3600)*1000-60000));
+ const account={sub:identity(request),origin:origin(env),username,password};
+ const encrypted=await seal({...account,token:value.Token.name,exp},env);
+ return {account,response:{session:encrypted,expiresAt:exp,authenticated:true}};
+}
 async function upstream(url,options={},fetcher=fetch,timeout=12000){const controller=new AbortController();let disconnect;const signal=options.signal;if(signal){if(signal.aborted)controller.abort();else{disconnect=()=>controller.abort();signal.addEventListener('abort',disconnect,{once:true})}}const timer=setTimeout(()=>controller.abort(),timeout);try{const r=await fetcher(url,{...options,redirect:'manual',signal:controller.signal});if(r.status>=300&&r.status<400){await r.body?.cancel();throw new RelayError(502,'NVR redirected the request. Check the configured protocol and port.','redirect')}return r}catch(e){if(e instanceof RelayError)throw e;throw new RelayError(502,e.name==='AbortError'?'NVR did not respond before the timeout.':'The hosted relay could not connect to the NVR. Check DDNS, forwarding, or certificate trust.','upstream')}finally{clearTimeout(timer);if(disconnect)signal.removeEventListener('abort',disconnect)}}
 async function readLimited(response,limit=1048576){const reader=response.body?.getReader();if(!reader)throw new RelayError(502,'NVR returned an empty response.','format');const chunks=[];let size=0;const timer=setTimeout(()=>reader.cancel(),12000);try{while(true){const r=await reader.read();if(r.done)break;size+=r.value.byteLength;if(size>limit){await reader.cancel();throw new RelayError(502,'NVR response exceeded the limit.','format')}chunks.push(r.value)}const all=new Uint8Array(size);let at=0;for(const b of chunks){all.set(b,at);at+=b.length}return all}finally{clearTimeout(timer);reader.releaseLock()}}
 async function command(env,cmd,param,token,fetcher){const u=new URL('/cgi-bin/api.cgi',origin(env));u.searchParams.set('cmd',cmd);if(token)u.searchParams.set('token',token);const r=await upstream(u.toString(),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify([{cmd,action:0,param}])},fetcher);if(!r.ok){await r.body?.cancel();throw new RelayError(502,'NVR returned HTTP '+r.status+'.','upstream')}let data;try{data=JSON.parse(decoder.decode(await readLimited(r)))}catch(e){if(e instanceof RelayError)throw e;throw new RelayError(502,'NVR response was not Reolink API JSON.','format')}const row=Array.isArray(data)?data[0]:null;if(!row||typeof row.code!=='number')throw new RelayError(502,'NVR returned an unrecognised API response.','format');if(row.code!==0){const n=Number(row.error?.rspCode);throw new RelayError(cmd==='Login'?401:400,(cmd==='Login'?'NVR rejected the login':'NVR rejected '+cmd)+(Number.isFinite(n)?' (code '+n+')':'')+'.','nvr')}return row.value||{}}
@@ -78,9 +118,39 @@ export async function handleApi(request,env,fetcher=fetch){const url=new URL(req
  if(path==='/api/relay/health'&&request.method==='GET'){try{const r=await upstream(new URL('/',origin(env)).toString(),{method:'GET'},fetcher,8000);const status=r.status;const bytes=await readLimited(r,2097152);const text=decoder.decode(bytes);return json({reachable:status===200&&/reolink/i.test(text),status,relay:true})}catch(e){return json({reachable:false,relay:true,error:e instanceof RelayError?e.message:'Connectivity check failed.'},502)}}
  identity(request);
  if(path==='/api/relay/config'&&request.method==='GET'){const u=new URL(origin(env));return json({origin:u.origin,host:u.hostname,protocol:u.protocol.slice(0,-1),port:u.port||({http:80,https:443})[u.protocol.slice(0,-1)],relay:true,rtmpPort:Number(env.NVR_RTMP_PORT||1935),transport:u.protocol==='http:'?'HTTP from relay to NVR':'HTTPS from relay to NVR'})}
- if(path==='/api/relay/login'&&request.method==='POST'){await key(env);const d=await body(request);if(typeof d.username!=='string'||!d.username.trim()||d.username.length>128||typeof d.password!=='string'||!d.password||d.password.length>512)throw new RelayError(400,'Enter your NVR username and password.');const value=await command(env,'Login',{User:{Version:'0',userName:d.username.trim(),password:d.password}},null,fetcher);if(!value.Token?.name)throw new RelayError(502,'NVR login returned no session token.','format');const exp=Date.now()+Math.min(TTL,Math.max(60000,Number(value.Token.leaseTime||3600)*1000-60000));const encrypted=await seal({sub:identity(request),origin:origin(env),username:d.username.trim(),password:d.password,token:value.Token.name,exp},env);return json({session:encrypted,expiresAt:exp,authenticated:true})}
+ if(path==='/api/relay/login'&&request.method==='POST'){
+  await key(env);
+  const d=await body(request);
+  if(typeof d.username!=='string'||!d.username.trim()||d.username.length>128||typeof d.password!=='string'||!d.password||d.password.length>512)throw new RelayError(400,'Enter your NVR username and password.');
+  const {account,response}=await authenticate(request,env,d.username.trim(),d.password,fetcher);
+  const cookie=d.remember===true?await seal({...account,exp:Date.now()+REMEMBER_SECONDS*1000},env,'remember'):null;
+  return json(response,200,cookie?rememberedCookie(cookie,REMEMBER_SECONDS):{});
+ }
+ if(path==='/api/relay/restore'&&request.method==='POST'){
+  const raw=rememberedValue(request);
+  if(!raw)return json({authenticated:false});
+  const saved=await unseal(raw,request,env,'remember');
+  if(typeof saved?.username!=='string'||typeof saved?.password!=='string'){
+   return json({authenticated:false},200,rememberedCookie('',0));
+  }
+  try{
+   const {response}=await authenticate(request,env,saved.username,saved.password,fetcher);
+   return json({...response,username:saved.username});
+  }catch(error){
+   if(error instanceof RelayError&&error.status===401&&error.kind==='nvr'){
+    return json({error:'The NVR rejected the saved connection. Sign in again.',kind:'saved-login'},401,rememberedCookie('',0));
+   }
+   throw error;
+  }
+ }
+ if(path==='/api/relay/logout'&&request.method==='POST'){
+  const active=await unseal(request.headers.get('X-NVR-Session'),request,env);
+  if(typeof active?.token==='string'){
+   try{await command(env,'Logout',{},active.token,fetcher)}catch{}
+  }
+  return json({signedOut:true},200,rememberedCookie('',0));
+ }
  const s=await session(request,env);
- if(path==='/api/relay/logout'&&request.method==='POST'){try{await command(env,'Logout',{},s.token,fetcher)}catch{}return json({signedOut:true})}
  if(path==='/api/relay/command'&&request.method==='POST'){const d=await body(request);const allowed=new Set(['GetDevInfo','GetChannelstatus','GetNetPort','GetEnc','Search']);if(!allowed.has(d.cmd))throw new RelayError(400,'This command is not allowed.');let param={};if(d.cmd==='GetEnc')param={channel:channel(d.param?.channel)};if(d.cmd==='Search'){const q=d.param?.Search;param={Search:{channel:channel(q?.channel),onlyStatus:0,streamType:quality(q?.streamType),StartTime:validateTime(q?.StartTime),EndTime:validateTime(q?.EndTime)}}}return json({value:await command(env,d.cmd,param,s.token,fetcher)})}
  if(path==='/api/relay/snapshot'&&request.method==='GET'){const ch=channel(url.searchParams.get('channel'));const stream=quality(url.searchParams.get('stream')||'main');const u=new URL('/cgi-bin/api.cgi',origin(env));u.search=new URLSearchParams({cmd:'Snap',channel:String(ch),snapType:stream,token:s.token,rs:String(Date.now())});const r=await upstream(u.toString(),{},fetcher);if(!r.ok||!r.headers.get('Content-Type')?.startsWith('image/')){await r.body?.cancel();throw new RelayError(502,'NVR did not return a snapshot image.','snapshot')}return new Response(await readLimited(r,12582912),{headers:{...JSON_HEADERS,'Content-Type':r.headers.get('Content-Type')}})}
  if(path==='/api/relay/stream'&&request.method==='GET'){

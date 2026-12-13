@@ -5,3 +5,34 @@
 header.app-header{backdrop-filter:none}
 /* Keep connection instructions legible on mobile. */
 .privacy,.small,.quiet p,#result,#video-state,#record-state{font-size:14px}.panel-title h2{font-size:18px}#checks b{font-size:14px}#checks small{font-size:13px}label{font-size:14px}input,select{font-size:16px}.camera-actions button{font-size:14px}.camera-info p{font-size:13px}
+
+.camera-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.camera-feed { position: relative; aspect-ratio: 16 / 9; overflow: hidden; background: #090d11; }
+.camera-feed video { display: block; visibility: hidden; }
+.camera-feed.has-video video { visibility: visible; }
+.feed-placeholder { position: absolute; inset: 0; display: grid; place-items: center; padding: 8px; color: var(--muted); text-align: center; font-size: 12px; }
+.camera-feed.has-video .feed-placeholder { display: none; }
+.camera-title { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+.camera-title h3 { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.camera-title button, .camera-actions button, .camera-actions select { min-height: 36px; padding: 6px 8px; font-size: 12px; }
+.camera-actions { flex-wrap: wrap; align-items: center; }
+.camera-actions select { width: auto; margin: 0; }
+.camera-actions button { flex: 0 1 auto; }
+.camera-actions button:disabled { display: none; }
+.camera-info .camera-status { margin: 8px 0 0; color: var(--muted); overflow-wrap: anywhere; }
+.camera[data-state="playing"] .camera-status { color: var(--green); }
+.camera[data-state="error"] .camera-status { color: var(--red); }
+.camera:fullscreen, .camera-expanded { display: flex; flex-direction: column; justify-content: center; border: 0; border-radius: 0; background: #090d11; }
+.camera-expanded { position: fixed; inset: 0; z-index: 60; }
+.camera:fullscreen .camera-feed, .camera-expanded .camera-feed { flex: 1; min-height: 0; aspect-ratio: auto; }
+.camera:fullscreen .camera-info, .camera-expanded .camera-info { flex-shrink: 0; padding: 14px max(18px, env(safe-area-inset-right)) max(14px, env(safe-area-inset-bottom)) max(18px, env(safe-area-inset-left)); }
+.camera-fullscreen-open { overflow: hidden; }
+#recordings #player-panel { margin-top: 18px; }
+@media (max-width: 600px) {
+  .camera-list { gap: 8px; }
+  .camera-info { padding: 8px; }
+  .camera-title { flex-wrap: wrap; }
+  .camera-title h3 { font-size: 13px; }
+  .camera-title button, .camera-actions button, .camera-actions select { min-height: 42px; }
+  .camera-status { font-size: 12px; }
+}

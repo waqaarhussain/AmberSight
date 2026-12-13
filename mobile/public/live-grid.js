@@ -1,0 +1,264 @@
+const STARTUP_TIMEOUT = 32000;
+const STALL_TIMEOUT = 12000;
+
+function mediaMessage(type, detail, features) {
+  if (type === 'MediaError') {
+    if (/codec|format/i.test(detail) && !features.mseH265Playback) {
+      return 'Browser could not decode this format. Try Sub to check the video connection.';
+    }
+    return 'Video reached the player, but decoding failed.';
+  }
+  return 'The live video connection failed.';
+}
+
+async function describeRelayFailure(url, client, signal) {
+  const response = await client.fetcher(url, {
+    mode: 'same-origin', credentials: 'same-origin', redirect: 'manual',
+    cache: 'no-store', headers: client.mediaHeaders(), signal,
+  });
+  const type = response.headers.get('Content-Type') || '';
+  if (!response.ok && type.startsWith('application/json')) {
+    const data = await response.json();
+    if (typeof data.error === 'string') return data.error;
+  } else {
+    await response.body?.cancel();
+  }
+  if (response.type === 'opaqueredirect' || response.status === 401 || response.status === 403) {
+    return 'The private site session needs attention. Reopen AmberSight and sign in again.';
+  }
+  if (!response.ok) return 'The hosted video request failed (HTTP ' + response.status + ').';
+  if (!type.startsWith('video/x-flv')) return 'The hosted site did not return an FLV video response.';
+  return 'The relay opened an FLV feed on retry. Try restarting this camera.';
+}
+
+export function createLiveGrid(container, report) {
+  let cameras = [];
+  let expanded;
+
+  function closeFullscreen() {
+    if (document.fullscreenElement === expanded?.card) {
+      document.exitFullscreen().catch(() => {});
+    }
+    if (!expanded) return;
+    expanded.card.classList.remove('camera-expanded');
+    expanded.expand.textContent = 'Fullscreen';
+    expanded = undefined;
+    document.body.classList.remove('camera-fullscreen-open');
+  }
+
+  document.addEventListener('fullscreenchange', () => {
+    if (!document.fullscreenElement && expanded && !expanded.card.classList.contains('camera-expanded')) {
+      closeFullscreen();
+    }
+  });
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && expanded) closeFullscreen();
+  });
+
+  function fullscreen(camera) {
+    if (expanded === camera) {
+      closeFullscreen();
+      return;
+    }
+    expanded = camera;
+    camera.expand.textContent = 'Exit fullscreen';
+    if (camera.card.requestFullscreen && document.fullscreenEnabled) {
+      camera.card.requestFullscreen().catch(() => useExpandedLayout(camera));
+    } else {
+      useExpandedLayout(camera);
+    }
+  }
+
+  function useExpandedLayout(camera) {
+    if (expanded !== camera) return;
+    camera.card.classList.add('camera-expanded');
+    document.body.classList.add('camera-fullscreen-open');
+  }
+
+  function setup(cam, client) {
+    const card = document.createElement('article');
+    card.className = 'camera';
+    card.innerHTML = `
+      <div class="camera-feed">
+        <video playsinline muted disableRemotePlayback></video>
+        <span class="feed-placeholder">Connecting…</span>
+      </div>
+      <div class="camera-info">
+        <div class="camera-title"><h3></h3><button type="button" class="expand">Fullscreen</button></div>
+        <div class="camera-actions">
+          <select><option value="main">Main</option><option value="sub">Sub</option></select>
+          <button type="button" class="camera-audio">Unmute</button>
+          <button type="button" class="camera-retry" hidden>Retry</button>
+        </div>
+        <p class="camera-status" role="status"></p>
+      </div>`;
+    const name = cam.name || 'Camera ' + (cam.channel + 1);
+    const label = card.querySelector('h3');
+    label.textContent = name;
+    const video = card.querySelector('video');
+    const feed = card.querySelector('.camera-feed');
+    const placeholder = card.querySelector('.feed-placeholder');
+    const quality = card.querySelector('select');
+    const expand = card.querySelector('.expand');
+    const retry = card.querySelector('.camera-retry');
+    const audio = card.querySelector('.camera-audio');
+    const status = card.querySelector('.camera-status');
+    video.muted = true;
+    quality.setAttribute('aria-label', name + ' stream quality');
+    let player;
+    let timeout;
+    let probe;
+    let run = 0;
+    let hasVideo = false;
+
+    function show(state, message) {
+      card.dataset.state = state;
+      placeholder.textContent = state === 'error' ? 'Video unavailable' : message;
+      status.textContent = message;
+      retry.hidden = state !== 'error';
+      audio.disabled = !hasVideo;
+      report(cameras, cam, state, message);
+    }
+
+    function stop() {
+      run++;
+      clearTimeout(timeout);
+      probe?.abort();
+      probe = undefined;
+      video.onplaying = video.onwaiting = video.onstalled = video.onerror = null;
+      hasVideo = false;
+      feed.classList.remove('has-video');
+      if (player) {
+        const closing = player;
+        player = undefined;
+        closing.destroy();
+      }
+    }
+
+    function start() {
+      stop();
+      retry.textContent = 'Retry';
+      const attempt = run;
+      const profile = quality.value;
+      const profileName = quality.selectedOptions[0].textContent;
+      const engine = globalThis.mpegts;
+      const features = engine?.getFeatureList();
+      show('connecting', 'Opening ' + profileName + '…');
+      if (!features?.mseLivePlayback) {
+        show('error', 'This browser cannot play live HTTP-FLV in AmberSight.');
+        return;
+      }
+      let url;
+      const fail = async (message, inspectRelay = false) => {
+        if (attempt !== run) return;
+        stop();
+        const failedRun = run;
+        show('error', message);
+        if (!inspectRelay || !client.isRelay || !url) return;
+        probe = new AbortController();
+        const controller = probe;
+        const deadline = setTimeout(() => controller.abort(), STARTUP_TIMEOUT);
+        try {
+          const details = await describeRelayFailure(url, client, controller.signal);
+          if (run === failedRun) show('error', details);
+        } catch {
+          if (run === failedRun) show('error', 'The browser could not read the hosted live video response.');
+        } finally {
+          clearTimeout(deadline);
+          if (probe === controller) probe = undefined;
+        }
+      };
+      try {
+        url = new URL(client.flvURL(cam.channel, profile), location.href).href;
+        engine.LoggingControl.enableAll = false;
+        engine.LoggingControl.enableCallback = false;
+        player = engine.createPlayer({
+          type: 'flv', isLive: true, url, hasAudio: true, hasVideo: true,
+          cors: !client.isRelay, withCredentials: !!client.isRelay,
+          referrerPolicy: client.isRelay ? 'same-origin' : 'no-referrer',
+        }, {
+          enableWorker: false, enableStashBuffer: false, lazyLoad: false,
+          autoCleanupSourceBuffer: true, headers: client.mediaHeaders?.() || {},
+        });
+        player.on(engine.Events.ERROR, (type, detail) => {
+          void fail(mediaMessage(type, detail, features), type === 'NetworkError');
+        });
+        video.onplaying = () => {
+          clearTimeout(timeout);
+          timeout = undefined;
+          hasVideo = true;
+          feed.classList.add('has-video');
+          show('playing', profileName + ' · ' + video.videoWidth + ' × ' + video.videoHeight);
+        };
+        video.onwaiting = video.onstalled = () => {
+          if (!hasVideo || timeout) return;
+          show('buffering', 'Buffering ' + profileName + '…');
+          timeout = setTimeout(() => void fail('Video stopped arriving. Retry this camera.'), STALL_TIMEOUT);
+        };
+        video.onerror = () => {
+          if (video.error?.code === 3) void fail('The browser received video but could not decode it.');
+        };
+        player.attachMediaElement(video);
+        timeout = setTimeout(() => void fail('No decoded video arrived.', true), STARTUP_TIMEOUT);
+        player.load();
+        player.play()?.catch(error => {
+          if (attempt !== run || error.name !== 'NotAllowedError') return;
+          clearTimeout(timeout);
+          timeout = undefined;
+          retry.hidden = false;
+          retry.textContent = 'Play';
+          status.textContent = 'Tap Play to start this camera.';
+        });
+      } catch {
+        void fail('Could not initialise this camera player.');
+      }
+    }
+
+    const camera = {card, expand, video, start, stop};
+    expand.onclick = () => fullscreen(camera);
+    quality.onchange = () => {
+      retry.textContent = 'Retry';
+      start();
+    };
+    retry.onclick = () => {
+      if (retry.textContent === 'Play' && player) {
+        video.play().catch(() => {});
+        retry.textContent = 'Retry';
+        timeout = setTimeout(() => {
+          stop();
+          show('error', 'No decoded video arrived. Retry this camera.');
+        }, STARTUP_TIMEOUT);
+      } else {
+        start();
+      }
+    };
+    audio.onclick = () => {
+      const muted = !video.muted;
+      if (!muted) {
+        for (const other of cameras) {
+          other.video.muted = true;
+          other.card.querySelector('.camera-audio').textContent = 'Unmute';
+        }
+      }
+      video.muted = muted;
+      audio.textContent = muted ? 'Unmute' : 'Mute';
+    };
+    container.append(card);
+    return camera;
+  }
+
+  return {
+    setChannels(channels, client) {
+      this.pause();
+      container.replaceChildren();
+      cameras = channels.map(cam => setup(cam, client));
+    },
+    resume() {
+      cameras.forEach(camera => camera.start());
+    },
+    pause() {
+      closeFullscreen();
+      cameras.forEach(camera => camera.stop());
+    },
+  };
+}

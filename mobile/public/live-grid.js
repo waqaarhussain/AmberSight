@@ -1,5 +1,6 @@
 const STARTUP_TIMEOUT = 32000;
 const STALL_TIMEOUT = 12000;
+const AUTO_MAIN_TIMEOUT = 10000;
 
 function mediaMessage(type, detail, features) {
   if (type === 'MediaError') {
@@ -36,10 +37,10 @@ export function createLiveGrid(container, report) {
   let expanded;
 
   function closeFullscreen() {
-    if (document.fullscreenElement === expanded?.card) {
+    if (!expanded) return;
+    if (document.fullscreenElement === expanded.card) {
       document.exitFullscreen().catch(() => {});
     }
-    if (!expanded) return;
     expanded.card.classList.remove('camera-expanded');
     expanded.expand.textContent = 'Fullscreen';
     expanded = undefined;
@@ -86,7 +87,7 @@ export function createLiveGrid(container, report) {
       <div class="camera-info">
         <div class="camera-title"><h3></h3><button type="button" class="expand">Fullscreen</button></div>
         <div class="camera-actions">
-          <select><option value="main">Main</option><option value="sub">Sub</option></select>
+          <select><option value="auto">Auto</option><option value="main">Main</option><option value="sub">Sub</option></select>
           <button type="button" class="camera-audio">Unmute</button>
           <button type="button" class="camera-retry" hidden>Retry</button>
         </div>
@@ -135,34 +136,39 @@ export function createLiveGrid(container, report) {
       }
     }
 
-    function start() {
+    function start(profile = quality.value === 'sub' ? 'sub' : 'main', fallback = false) {
       stop();
       retry.textContent = 'Retry';
+      retry.onclick = () => start();
       const attempt = run;
-      const profile = quality.value;
-      const profileName = quality.selectedOptions[0].textContent;
+      const profileName = profile === 'main' ? 'Main' : 'Sub';
+      const wait = quality.value === 'auto' && profile === 'main' ? AUTO_MAIN_TIMEOUT : STARTUP_TIMEOUT;
       const engine = globalThis.mpegts;
       const features = engine?.getFeatureList();
-      show('connecting', 'Opening ' + profileName + '…');
+      show('connecting', fallback ? 'Main unavailable. Opening Sub…' : 'Opening ' + profileName + '…');
       if (!features?.mseLivePlayback) {
         show('error', 'This browser cannot play live HTTP-FLV in AmberSight.');
         return;
       }
       let url;
-      const fail = async (message, inspectRelay = false) => {
+      const fail = async (message, inspectRelay = false, statusCode) => {
         if (attempt !== run) return;
+        if (quality.value === 'auto' && profile === 'main' && statusCode !== 401 && statusCode !== 403) {
+          start('sub', true);
+          return;
+        }
         stop();
         const failedRun = run;
-        show('error', message);
+        show('error', profileName + ' · ' + message);
         if (!inspectRelay || !client.isRelay || !url) return;
         probe = new AbortController();
         const controller = probe;
         const deadline = setTimeout(() => controller.abort(), STARTUP_TIMEOUT);
         try {
           const details = await describeRelayFailure(url, client, controller.signal);
-          if (run === failedRun) show('error', details);
+          if (run === failedRun) show('error', profileName + ' · ' + details);
         } catch {
-          if (run === failedRun) show('error', 'The browser could not read the hosted live video response.');
+          if (run === failedRun) show('error', profileName + ' · The browser could not read the hosted live video response.');
         } finally {
           clearTimeout(deadline);
           if (probe === controller) probe = undefined;
@@ -180,15 +186,15 @@ export function createLiveGrid(container, report) {
           enableWorker: false, enableStashBuffer: false, lazyLoad: false,
           autoCleanupSourceBuffer: true, headers: client.mediaHeaders?.() || {},
         });
-        player.on(engine.Events.ERROR, (type, detail) => {
-          void fail(mediaMessage(type, detail, features), type === 'NetworkError');
+        player.on(engine.Events.ERROR, (type, detail, info) => {
+          void fail(mediaMessage(type, detail, features), type === 'NetworkError', info?.code);
         });
         video.onplaying = () => {
           clearTimeout(timeout);
           timeout = undefined;
           hasVideo = true;
           feed.classList.add('has-video');
-          show('playing', profileName + ' · ' + video.videoWidth + ' × ' + video.videoHeight);
+          show('playing', profileName + ' · ' + video.videoWidth + ' × ' + video.videoHeight + (fallback ? ' · Main unavailable' : ''));
         };
         video.onwaiting = video.onstalled = () => {
           if (!hasVideo || timeout) return;
@@ -199,7 +205,7 @@ export function createLiveGrid(container, report) {
           if (video.error?.code === 3) void fail('The browser received video but could not decode it.');
         };
         player.attachMediaElement(video);
-        timeout = setTimeout(() => void fail('No decoded video arrived.', true), STARTUP_TIMEOUT);
+        timeout = setTimeout(() => void fail('No decoded video arrived.', true), wait);
         player.load();
         player.play()?.catch(error => {
           if (attempt !== run || error.name !== 'NotAllowedError') return;
@@ -208,6 +214,13 @@ export function createLiveGrid(container, report) {
           retry.hidden = false;
           retry.textContent = 'Play';
           status.textContent = 'Tap Play to start this camera.';
+          retry.onclick = () => {
+            retry.hidden = true;
+            retry.textContent = 'Retry';
+            retry.onclick = () => start();
+            timeout = setTimeout(() => void fail('No decoded video arrived.', true), wait);
+            video.play().catch(() => void fail('Playback could not start.'));
+          };
         });
       } catch {
         void fail('Could not initialise this camera player.');
@@ -216,22 +229,7 @@ export function createLiveGrid(container, report) {
 
     const camera = {card, expand, video, start, stop};
     expand.onclick = () => fullscreen(camera);
-    quality.onchange = () => {
-      retry.textContent = 'Retry';
-      start();
-    };
-    retry.onclick = () => {
-      if (retry.textContent === 'Play' && player) {
-        video.play().catch(() => {});
-        retry.textContent = 'Retry';
-        timeout = setTimeout(() => {
-          stop();
-          show('error', 'No decoded video arrived. Retry this camera.');
-        }, STARTUP_TIMEOUT);
-      } else {
-        start();
-      }
-    };
+    quality.onchange = () => start();
     audio.onclick = () => {
       const muted = !video.muted;
       if (!muted) {

@@ -191,3 +191,35 @@ test('a time jump uses the web console Playback parameters with the relay sessio
  assert.equal(media.headers.get('Content-Type'),'video/x-flv');
  assert.equal(await media.text(),'FLV fixture');
 });
+
+test('Playback Cloud has a real disconnected state and its routes require site identity',async()=>{
+ const status=await relayFetch(req('/api/archive/status'),env);
+ assert.deepEqual(await status.json(),{configured:false,provider:'External archive'});
+ const noAuth=await relayFetch(req('/api/archive/media?id=a1',{user:''}),env);
+ assert.equal(noAuth.status,401);
+ const noArchive=await relayFetch(req('/api/archive/catalog?date=2026-12-13'),env);
+ assert.equal(noArchive.status,503);
+});
+
+test('Playback Cloud lists files and downloads a five-minute clip through its configured connector',async()=>{
+ const archive={...env,ARCHIVE_ORIGIN:'https://archive.example',ARCHIVE_TOKEN:'archive-secret',ARCHIVE_PROVIDER:'nas'};
+ const seen=[];
+ const fetcher=async(address,options)=>{
+  const url=new URL(address);
+  assert.equal(url.origin,archive.ARCHIVE_ORIGIN);
+  assert.equal(options.headers.Authorization,'Bearer archive-secret');
+  seen.push(url.pathname);
+  if(url.pathname==='/v1/catalog'){
+   assert.equal(url.searchParams.get('date'),'2026-12-13');
+   return Response.json({recordings:[{id:'a1',cameraId:'front-left',cameraName:'Front Left',start:'2026-12-13T08:00:00Z',duration:1500,token:'private'}]});
+  }
+  assert.deepEqual(Object.fromEntries(url.searchParams),{id:'a1',offset:'600',duration:'300'});
+  return new Response('video test data',{headers:{'Content-Type':'video/mp4'}});
+ };
+ const catalog=await relayFetch(req('/api/archive/catalog?date=2026-12-13'),archive,fetcher);
+ assert.equal((await catalog.json()).recordings[0].id,'a1');
+ const clip=await relayFetch(req('/api/archive/clip?id=a1&offset=600&duration=900'),archive,fetcher);
+ assert.match(clip.headers.get('Content-Disposition'),/^attachment/);
+ assert.equal(await clip.text(),'video test data');
+ assert.deepEqual(seen,['/v1/catalog','/v1/clip']);
+});

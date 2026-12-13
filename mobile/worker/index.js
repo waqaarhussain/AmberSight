@@ -1,4 +1,4 @@
-// AmberSight private HTTP relay. Only the operator-configured NVR is reachable.
+// AmberSight private relay for the configured NVR and archive connector.
 const ASSETS = /* EMBEDDED_ASSETS */ {};
 const encoder=new TextEncoder(),decoder=new TextDecoder();
 const TTL=45*60*1000;
@@ -158,10 +158,95 @@ async function serveRecording(request,url,env,fetcher){
  return new Response(remote.body,{status:remote.status,headers});
 }
 
+const ARCHIVE_ID=/^[a-zA-Z0-9_-]{1,128}$/;
+const ARCHIVE_PROVIDERS={onedrive:'OneDrive',smb:'SMB / NAS',nfs:'NFS / NAS',ftp:'FTP',ftps:'FTPS',nas:'NAS'};
+
+async function archiveFetch(request,url,env,fetcher){
+ if(request.method!=='GET')throw new RelayError(405,'Archive access requires GET.','archive');
+ const route=url.pathname.slice('/api/archive/'.length);
+ const configured=Boolean(env.ARCHIVE_ORIGIN&&env.ARCHIVE_TOKEN);
+ const provider=Object.hasOwn(ARCHIVE_PROVIDERS,env.ARCHIVE_PROVIDER)?ARCHIVE_PROVIDERS[env.ARCHIVE_PROVIDER]:'External archive';
+ if(route==='status')return json({configured,provider});
+ if(!['catalog','media','clip'].includes(route))throw new RelayError(404,'Archive route not found.','archive');
+ if(!configured)throw new RelayError(503,'No backup storage is connected.','archive');
+ const target=new URL(env.ARCHIVE_ORIGIN);
+ if(target.protocol!=='https:'||target.username||target.password||target.pathname!=='/'||target.search||target.hash){
+  throw new RelayError(503,'The archive connector needs an HTTPS origin.','archive');
+ }
+ target.pathname='/v1/'+route;
+ const headers={Authorization:'Bearer '+env.ARCHIVE_TOKEN};
+ if(route==='catalog'){
+  const date=url.searchParams.get('date');
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(date||'')||!Number.isFinite(Date.parse(date))){
+   throw new RelayError(400,'Choose a valid recording date.','archive');
+  }
+  target.searchParams.set('date',date);
+  headers.Accept='application/json';
+ }else{
+  const id=url.searchParams.get('id');
+  if(!ARCHIVE_ID.test(id||''))throw new RelayError(400,'Invalid archive recording ID.','archive');
+  target.searchParams.set('id',id);
+  headers.Accept='video/mp4, application/octet-stream';
+  const range=request.headers.get('Range');
+  if(range){
+   if(!/^bytes=(?:\d+-\d*|-\d+)$/.test(range))return new Response(null,{status:416});
+   headers.Range=range;
+  }
+  if(route==='clip'){
+   const offset=url.searchParams.get('offset');
+   if(!/^\d{1,4}$/.test(offset||'')||Number(offset)>=3600)throw new RelayError(400,'Invalid clip start time.','archive');
+   target.searchParams.set('offset',offset);
+   target.searchParams.set('duration','300');
+  }
+ }
+ let response;
+ try{
+  response=await upstream(target.toString(),{headers,signal:request.signal},fetcher,25000);
+ }catch{
+  throw new RelayError(502,'Could not reach the archive connector.','archive');
+ }
+ if(response.status===416&&route!=='catalog'){
+  await response.body?.cancel();
+  const contentRange=response.headers.get('Content-Range');
+  return new Response(null,{status:416,headers:contentRange?{'Content-Range':contentRange}:{}});
+ }
+ if(!response.ok){
+  await response.body?.cancel();
+  throw new RelayError(502,'The archive connector returned HTTP '+response.status+'.','archive');
+ }
+ if(route==='catalog'){
+  let data;
+  try{data=JSON.parse(decoder.decode(await readLimited(response)));}
+  catch{throw new RelayError(502,'The archive connector returned an invalid catalogue.','archive');}
+  if(!Array.isArray(data?.recordings))throw new RelayError(502,'The archive catalogue has no recording list.','archive');
+  const recordings=data.recordings.filter(item=>item&&
+   typeof item.id==='string'&&ARCHIVE_ID.test(item.id)&&
+   typeof item.cameraId==='string'&&ARCHIVE_ID.test(item.cameraId)&&typeof item.cameraName==='string'&&
+   typeof item.start==='string'&&Number.isFinite(Date.parse(item.start))&&
+   Number.isFinite(item.duration)&&item.duration>0&&item.duration<=3600
+  ).map(({id,cameraId,cameraName,start,duration})=>({id,cameraId,cameraName:cameraName.slice(0,100),start,duration}));
+  return json({recordings});
+ }
+ const type=response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase();
+ if(!response.body||!['video/mp4','application/octet-stream'].includes(type)||
+    (response.status===206&&!response.headers.get('Content-Range'))){
+  await response.body?.cancel();
+  throw new RelayError(502,'The archive did not return a playable MP4 file.','archive');
+ }
+ const output={...JSON_HEADERS,'Content-Type':'video/mp4','Cache-Control':'no-store, no-transform'};
+ for(const name of ['Accept-Ranges','Content-Range','Content-Length']){
+  const value=response.headers.get(name);
+  if(value)output[name]=value;
+ }
+ if(route==='clip')output['Content-Disposition']='attachment; filename="ambersight-clip.mp4"';
+ return new Response(response.body,{status:response.status,headers:output});
+}
+
 export async function handleApi(request,env,fetcher=fetch){const url=new URL(request.url);checkOrigin(request);const path=url.pathname;
  // Read-only connectivity check. Access is still restricted by the private Sites gate.
  if(path==='/api/relay/health'&&request.method==='GET'){try{const r=await upstream(new URL('/',origin(env)).toString(),{method:'GET'},fetcher,8000);const status=r.status;const bytes=await readLimited(r,2097152);const text=decoder.decode(bytes);return json({reachable:status===200&&/reolink/i.test(text),status,relay:true})}catch(e){return json({reachable:false,relay:true,error:e instanceof RelayError?e.message:'Connectivity check failed.'},502)}}
  identity(request);
+ if(path.startsWith('/api/archive/'))return archiveFetch(request,url,env,fetcher);
  if(path==='/api/relay/config'&&request.method==='GET'){const u=new URL(origin(env));return json({origin:u.origin,host:u.hostname,protocol:u.protocol.slice(0,-1),port:u.port||({http:80,https:443})[u.protocol.slice(0,-1)],relay:true,rtmpPort:Number(env.NVR_RTMP_PORT||1935),transport:u.protocol==='http:'?'HTTP from relay to NVR':'HTTPS from relay to NVR'})}
  if(path==='/api/relay/login'&&request.method==='POST'){
   await key(env);

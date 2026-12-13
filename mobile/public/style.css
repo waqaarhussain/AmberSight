@@ -138,3 +138,17 @@ body:has(#recordings.show-recording:not([hidden])) footer { display: none; }
 /* Reveal the ready feeds together on the first frame of the monitor wall. */
 .camera-list.awaiting-feeds .camera-feed video { visibility: hidden; }
 .camera-list.awaiting-feeds .camera-feed.has-video .feed-placeholder { display: grid; }
+
+.archive-panel { margin-top: 14px; }
+.archive-fields { display: grid; grid-template-columns: 1fr 1fr auto; align-items: end; gap: 12px; }
+.archive-fields label { min-width: 0; margin: 0; }
+.archive-fields .primary { white-space: nowrap; }
+#archive-video { display: block; width: 100%; max-height: min(60dvh, 540px); background: #090d11; }
+.archive-export { display: flex; align-items: center; gap: 12px; margin-top: 10px; flex-wrap: wrap; }
+#archive-clip { background: var(--amber); color: #241c10; text-decoration: none; font-weight: 650; border-radius: 6px; padding: 10px 12px; }
+#archive-clip-time { color: var(--muted); font-variant-numeric: tabular-nums; }
+@media (max-width: 600px) {
+  .archive-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .archive-fields .primary { grid-column: 1 / -1; }
+  header nav button span { white-space: nowrap; }
+}

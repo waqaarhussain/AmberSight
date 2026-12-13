@@ -31,6 +31,18 @@ Passwords are posted to the private relay only during login. The relay obtains a
 
 Disconnect stops video, clears client memory and attempts NVR logout. The app does not record footage. The service worker caches only explicitly listed same-origin static assets and never NVR/API responses. No camera credentials or footage are committed to GitHub.
 
+## Playback Cloud
+
+The hosted site browses and plays an external archive. An always-on recorder writes the full-resolution main streams into hour-aligned files and maintains the catalogue, with a separate entry when a stream returns after a gap. The hosted site uses a private HTTPS connector for OneDrive, SMB, NFS, FTP or other underlying storage. Set `ARCHIVE_ORIGIN` to its HTTPS origin, `ARCHIVE_TOKEN` to its bearer secret, and optionally `ARCHIVE_PROVIDER` to `onedrive`, `smb`, `nfs`, `ftp`, `ftps`, or `nas`. Until configured, Playback Cloud shows the connection status.
+
+The connector contract consists of authenticated GET requests:
+
+- `/v1/catalog?date=YYYY-MM-DD` returns `{"recordings":[{"id":"a1","cameraId":"front-left","cameraName":"Front Left","start":"2026-12-13T08:00:00Z","duration":1500}]}`. Use stable IDs containing letters, digits, hyphens or underscores. Return timestamps with an explicit UTC offset and durations in seconds up to 3600. Return one item per continuous file or part. The connector defines the catalogue date using the recorder's time zone.
+- `/v1/media?id=a1` serves the archived MP4 and should support byte ranges for browser playback.
+- `/v1/clip?id=a1&offset=600&duration=300` returns a downloadable MP4 beginning at the given offset in seconds, limited to the available footage in that file. Cut from the full-resolution archive. The recorder or connector handles clip generation.
+
+The site proxies these responses behind its private sign-in and never exposes the connector secret to the browser.
+
 ## Build and check
 
 Use a current Node.js release with Web Crypto and Fetch support:

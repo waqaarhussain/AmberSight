@@ -126,6 +126,7 @@ export function createLiveGrid(container, report) {
     let probe;
     let run = 0;
     let hasVideo = false;
+    let statistics = null;
 
     function show(state, message) {
       card.dataset.state = state;
@@ -147,6 +148,7 @@ export function createLiveGrid(container, report) {
       probe = undefined;
       video.onplaying = video.onwaiting = video.onstalled = video.onerror = null;
       hasVideo = false;
+      statistics = null;
       feed.classList.remove('has-video');
       if (player) {
         const closing = player;
@@ -212,8 +214,12 @@ export function createLiveGrid(container, report) {
           cors: !client.isRelay, withCredentials: !!client.isRelay,
           referrerPolicy: client.isRelay ? 'same-origin' : 'no-referrer',
         }, {
-          enableWorker: false, enableStashBuffer: false, lazyLoad: false,
+          enableWorker: true,
+          enableStashBuffer: false,
+          lazyLoad: false,
           autoCleanupSourceBuffer: true,
+          autoCleanupMaxBackwardDuration: 30,
+          autoCleanupMinBackwardDuration: 10,
           liveBufferLatencyChasing: true,
           liveBufferLatencyChasingOnPaused: true,
           liveBufferLatencyMaxLatency: 3,
@@ -223,6 +229,11 @@ export function createLiveGrid(container, report) {
         player.on(engine.Events.ERROR, (type, detail, info) => {
           void fail(mediaMessage(type, detail, features), type === 'NetworkError', info?.code);
         });
+        if (engine.Events.STATISTICS_INFO) {
+          player.on(engine.Events.STATISTICS_INFO, info => {
+            if (attempt === run) statistics = {speed:info.speed, dropped:info.droppedFrames};
+          });
+        }
         if (engine.Events.LOADING_COMPLETE) {
           player.on(engine.Events.LOADING_COMPLETE, () => void fail('The live feed ended.', true));
         }
@@ -326,7 +337,9 @@ export function createLiveGrid(container, report) {
         const ranges = video.buffered;
         const seconds = ranges?.length ? Math.max(0, ranges.end(ranges.length - 1) - video.currentTime) : null;
         return 'Channel ' + (cam.channel + 1) + ' · ' + (card.dataset.state || 'waiting') +
-          (seconds===null?'':' · '+seconds.toFixed(1)+'s buffered ahead');
+          (seconds===null?'':' · '+seconds.toFixed(1)+'s buffered ahead') +
+          (Number.isFinite(statistics?.speed)?' · '+Math.round(statistics.speed)+' KB/s input':'') +
+          (Number.isFinite(statistics?.dropped)?' · '+statistics.dropped+' dropped frames':'');
       },
       updateAudioControl() { audio.disabled = !hasVideo; },
       mute() { video.muted = true; audio.textContent = 'Unmute'; },

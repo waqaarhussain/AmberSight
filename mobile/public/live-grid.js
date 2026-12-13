@@ -1,6 +1,8 @@
 const STARTUP_TIMEOUT = 32000;
 const STALL_TIMEOUT = 12000;
 const AUTO_BALANCED_TIMEOUT = 10000;
+const RECOVERY_DELAYS = [1000, 3000];
+const STABLE_PLAYBACK = 30000;
 
 function mediaMessage(type, detail, features) {
   if (type === 'MediaError') {
@@ -29,7 +31,7 @@ async function describeRelayFailure(url, client, signal) {
   }
   if (!response.ok) return 'The hosted video request failed (HTTP ' + response.status + ').';
   if (!type.startsWith('video/x-flv')) return 'The hosted site did not return an FLV video response.';
-  return 'The relay opened an FLV feed on retry. Try restarting this camera.';
+  return 'The feed is reachable again. Select Retry to reconnect.';
 }
 
 export function createLiveGrid(container, report) {
@@ -135,6 +137,7 @@ export function createLiveGrid(container, report) {
     function stop() {
       run++;
       clearTimeout(timeout);
+      timeout = undefined;
       probe?.abort();
       probe = undefined;
       video.onplaying = video.onwaiting = video.onstalled = video.onerror = null;
@@ -147,16 +150,17 @@ export function createLiveGrid(container, report) {
       }
     }
 
-    function start(profile = quality.value === 'auto' ? 'ext' : quality.value) {
+    function start(profile = quality.value === 'auto' ? 'ext' : quality.value, recovery = 0) {
       stop();
       retry.textContent = 'Retry';
       retry.onclick = () => start();
       const attempt = run;
+      let playingSince = null;
       const profileName = {main:'Clear', ext:'Balanced', sub:'Fluent'}[profile];
       const wait = quality.value === 'auto' && profile === 'ext' ? AUTO_BALANCED_TIMEOUT : STARTUP_TIMEOUT;
       const engine = globalThis.mpegts;
       const features = engine?.getFeatureList();
-      show('connecting', 'Opening ' + profileName + '…');
+      show(recovery ? 'reconnecting' : 'connecting', (recovery ? 'Reconnecting ' : 'Opening ') + profileName + '…');
       if (!features?.mseLivePlayback) {
         show('error', 'This browser cannot play live HTTP-FLV in AmberSight.');
         return;
@@ -165,11 +169,20 @@ export function createLiveGrid(container, report) {
       const fail = async (message, inspectRelay = false, statusCode) => {
         if (attempt !== run) return;
         if (quality.value === 'auto' && profile === 'ext' && statusCode !== 401 && statusCode !== 403) {
-          start('sub');
+          start('sub', recovery);
           return;
         }
+        const retryNumber = playingSince !== null && Date.now() - playingSince >= STABLE_PLAYBACK ? 0 : recovery;
         stop();
         const failedRun = run;
+        if (inspectRelay && statusCode !== 401 && statusCode !== 403 && retryNumber < RECOVERY_DELAYS.length) {
+          settleFeed(card);
+          show('reconnecting', 'Reconnecting ' + profileName + '…');
+          timeout = setTimeout(() => {
+            if (failedRun === run) start(profile, retryNumber + 1);
+          }, RECOVERY_DELAYS[retryNumber]);
+          return;
+        }
         show('error', profileName + ' · ' + message);
         if (!inspectRelay || !client.isRelay || !url) return;
         probe = new AbortController();
@@ -200,7 +213,11 @@ export function createLiveGrid(container, report) {
         player.on(engine.Events.ERROR, (type, detail, info) => {
           void fail(mediaMessage(type, detail, features), type === 'NetworkError', info?.code);
         });
+        if (engine.Events.LOADING_COMPLETE) {
+          player.on(engine.Events.LOADING_COMPLETE, () => void fail('The live feed ended.', true));
+        }
         video.onplaying = () => {
+          if (!hasVideo) playingSince = Date.now();
           clearTimeout(timeout);
           timeout = undefined;
           hasVideo = true;
@@ -210,7 +227,7 @@ export function createLiveGrid(container, report) {
         video.onwaiting = video.onstalled = () => {
           if (!hasVideo || timeout) return;
           show('buffering', 'Buffering ' + profileName + '…');
-          timeout = setTimeout(() => void fail('Video stopped arriving. Retry this camera.'), STALL_TIMEOUT);
+          timeout = setTimeout(() => void fail('Video stopped arriving.', true), STALL_TIMEOUT);
         };
         video.onerror = () => {
           if (video.error?.code === 3) void fail('The browser received video but could not decode it.');

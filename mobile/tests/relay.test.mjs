@@ -114,3 +114,30 @@ test('a different site identity cannot restore the encrypted NVR login', async (
  assert.deepEqual(await result.json(),{authenticated:false});
  assert.match(result.headers.get('Set-Cookie'),/Max-Age=0/);
 });
+
+test('recording playback serves the original NVR file and forwards byte ranges', async () => {
+ const session=await login();
+ const source='1-0-0-01261213000000-00000';
+ const ticketResponse=await relayFetch(req('/api/relay/recording',{method:'POST',session,body:{source}}),env);
+ assert.equal(ticketResponse.status,200);
+ const {url}=await ticketResponse.json();
+ assert.ok(url.startsWith('/api/relay/recording?ticket='));
+ assert.ok(!url.includes('upstream-token'));
+ const blocked=await relayFetch(req(url,{user:'other-owner'}),env,()=>{throw Error('must not reach NVR')});
+ assert.equal(blocked.status,401);
+ const stream=req(url);
+ stream.headers.set('Range','bytes=0-1');
+ const media=await relayFetch(stream,env,async(address,options)=>{
+  const target=new URL(address);
+  assert.equal(target.origin,env.NVR_ORIGIN);
+  assert.equal(target.searchParams.get('cmd'),'Download');
+  assert.equal(target.searchParams.get('source'),source);
+  assert.equal(target.searchParams.get('token'),'upstream-token');
+  assert.equal(options.headers.Range,'bytes=0-1');
+  return new Response('mp',{status:206,headers:{'Content-Type':'application/octet-stream','Content-Range':'bytes 0-1/4000','Content-Length':'2'}});
+ });
+ assert.equal(media.status,206);
+ assert.equal(media.headers.get('Content-Type'),'video/mp4');
+ assert.equal(media.headers.get('Content-Range'),'bytes 0-1/4000');
+ assert.equal(await media.text(),'mp');
+});

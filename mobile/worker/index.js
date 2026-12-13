@@ -113,6 +113,42 @@ async function openFlv(url,stream,signal,fetcher){
  });
  return new Response(body,{headers:{'Content-Type':'video/x-flv','Cache-Control':'no-store, no-transform','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Accel-Buffering':'no','X-AmberSight-Stream':stream}});
 }
+async function serveRecording(request,url,env,fetcher){
+ const media=await unseal(url.searchParams.get('ticket'),request,env,'recording');
+ if(typeof media?.source!=='string'||typeof media?.token!=='string'){
+  throw new RelayError(401,'Reopen the recording to renew its playback link.','recording');
+ }
+ const upstreamUrl=new URL('/cgi-bin/api.cgi',origin(env));
+ upstreamUrl.search=new URLSearchParams({cmd:'Download',source:media.source,output:'recording.mp4',token:media.token});
+ const range=request.headers.get('Range');
+ if(range&&!/^bytes=(?:\d+-\d*|-\d+)$/.test(range))return new Response(null,{status:416});
+ const remote=await upstream(upstreamUrl.toString(),{
+  signal:request.signal,
+  headers:{Accept:'video/mp4,application/octet-stream',...(range?{Range:range}:{})},
+ },fetcher,20000);
+ const headers={...JSON_HEADERS,'Cache-Control':'no-store, no-transform'};
+ const contentRange=remote.headers.get('Content-Range');
+ if(remote.status===416){
+  await remote.body?.cancel();
+  return new Response(null,{status:416,headers:{...headers,...(contentRange?{'Content-Range':contentRange}:{})}});
+ }
+ if(!remote.ok){
+  await remote.body?.cancel();
+  throw new RelayError(502,'NVR recording download returned HTTP '+remote.status+'.','recording');
+ }
+ const type=remote.headers.get('Content-Type')?.split(';')[0].trim();
+ if(!remote.body||!['video/mp4','application/octet-stream'].includes(type)||(remote.status===206&&!contentRange)){
+  await remote.body?.cancel();
+  throw new RelayError(502,'The NVR did not return an MP4 recording.','recording');
+ }
+ headers['Content-Type']='video/mp4';
+ for(const name of ['Content-Length','Content-Range','Accept-Ranges']){
+  const value=remote.headers.get(name);
+  if(value)headers[name]=value;
+ }
+ return new Response(remote.body,{status:remote.status,headers});
+}
+
 export async function handleApi(request,env,fetcher=fetch){const url=new URL(request.url);checkOrigin(request);const path=url.pathname;
  // Read-only connectivity check. Access is still restricted by the private Sites gate.
  if(path==='/api/relay/health'&&request.method==='GET'){try{const r=await upstream(new URL('/',origin(env)).toString(),{method:'GET'},fetcher,8000);const status=r.status;const bytes=await readLimited(r,2097152);const text=decoder.decode(bytes);return json({reachable:status===200&&/reolink/i.test(text),status,relay:true})}catch(e){return json({reachable:false,relay:true,error:e instanceof RelayError?e.message:'Connectivity check failed.'},502)}}
@@ -150,7 +186,14 @@ export async function handleApi(request,env,fetcher=fetch){const url=new URL(req
   }
   return json({signedOut:true},200,rememberedCookie('',0));
  }
+ if(path==='/api/relay/recording'&&request.method==='GET')return serveRecording(request,url,env,fetcher);
  const s=await session(request,env);
+ if(path==='/api/relay/recording'&&request.method==='POST'){
+  const {source}=await body(request);
+  if(typeof source!=='string'||!source||source.length>1024||/[\r\n\0]/.test(source))throw new RelayError(400,'Missing or invalid NVR recording filename.','recording');
+  const ticket=await seal({sub:s.sub,origin:s.origin,token:s.token,source,exp:s.exp},env,'recording');
+  return json({url:'/api/relay/recording?'+new URLSearchParams({ticket})});
+ }
  if(path==='/api/relay/command'&&request.method==='POST'){const d=await body(request);const allowed=new Set(['GetDevInfo','GetChannelstatus','GetNetPort','GetEnc','Search']);if(!allowed.has(d.cmd))throw new RelayError(400,'This command is not allowed.');let param={};if(d.cmd==='GetEnc')param={channel:channel(d.param?.channel)};if(d.cmd==='Search'){const q=d.param?.Search;param={Search:{channel:channel(q?.channel),onlyStatus:0,streamType:quality(q?.streamType),StartTime:validateTime(q?.StartTime),EndTime:validateTime(q?.EndTime)}}}return json({value:await command(env,d.cmd,param,s.token,fetcher)})}
  if(path==='/api/relay/snapshot'&&request.method==='GET'){const ch=channel(url.searchParams.get('channel'));const stream=quality(url.searchParams.get('stream')||'main');const u=new URL('/cgi-bin/api.cgi',origin(env));u.search=new URLSearchParams({cmd:'Snap',channel:String(ch),snapType:stream,token:s.token,rs:String(Date.now())});const r=await upstream(u.toString(),{},fetcher);if(!r.ok||!r.headers.get('Content-Type')?.startsWith('image/')){await r.body?.cancel();throw new RelayError(502,'NVR did not return a snapshot image.','snapshot')}return new Response(await readLimited(r,12582912),{headers:{...JSON_HEADERS,'Content-Type':r.headers.get('Content-Type')}})}
  if(path==='/api/relay/stream'&&request.method==='GET'){

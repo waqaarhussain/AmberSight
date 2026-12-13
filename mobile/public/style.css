@@ -89,3 +89,31 @@ body.show-live-grid .content:has(#cameras.has-cameras) {
   }
   #cameras.has-cameras .heading h1 { font-size: 21px; }
 }
+
+/* An open recording occupies the viewport; the search stays available on return. */
+body:has(#recordings.show-recording:not([hidden])) footer { display: none; }
+.content:has(#recordings.show-recording:not([hidden])) {
+  height: calc(100dvh - 58px);
+  min-height: 0;
+  padding: 10px clamp(8px, 2vw, 24px);
+}
+#recordings.show-recording { height: 100%; }
+#recordings.show-recording > .heading,
+#recordings.show-recording #record-browser { display: none; }
+#recordings.show-recording #player-panel {
+  height: 100%;
+  margin: 0;
+  padding: clamp(8px, 1.4vw, 16px);
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto auto;
+  gap: 8px;
+}
+#recordings.show-recording .player-head { margin: 0; }
+#recordings.show-recording .player-head h2 { min-width: 0; overflow-wrap: anywhere; }
+#recordings.show-recording #video-wrap { aspect-ratio: auto; min-height: 0; }
+#recordings.show-recording #video-state { margin: 0; font-size: 13px; }
+@media (max-width: 600px) {
+  .content:has(#recordings.show-recording:not([hidden])) {
+    height: calc(100dvh - 54px - 58px - env(safe-area-inset-bottom));
+  }
+}

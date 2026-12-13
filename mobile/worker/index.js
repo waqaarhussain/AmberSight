@@ -5,7 +5,7 @@ const TTL=45*60*1000;
 const REMEMBER_SECONDS=30*24*60*60;
 const REMEMBER_COOKIE='__Host-ambersight-nvr';
 const JSON_HEADERS={'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'};
-class RelayError extends Error{constructor(status,message,kind='relay'){super(message);this.status=status;this.kind=kind}}
+class RelayError extends Error{constructor(status,message,kind='relay',nvrCode){super(message);this.status=status;this.kind=kind;this.nvrCode=nvrCode}}
 const json=(data,status=200,headers={})=>new Response(JSON.stringify(data),{status,headers:{...JSON_HEADERS,...headers}});
 function rememberedCookie(value,maxAge){
  return {'Set-Cookie':`${REMEMBER_COOKIE}=${value}; Path=/; Max-Age=${maxAge}; Secure; HttpOnly; SameSite=Strict`};
@@ -52,11 +52,11 @@ async function authenticate(request,env,username,password,fetcher){
  const exp=Date.now()+Math.min(TTL,Math.max(60000,Number(value.Token.leaseTime||3600)*1000-60000));
  const account={sub:identity(request),origin:origin(env),username,password};
  const encrypted=await seal({...account,token:value.Token.name,exp},env);
- return {account,response:{session:encrypted,expiresAt:exp,authenticated:true}};
+ return {account,token:value.Token.name,response:{session:encrypted,expiresAt:exp,authenticated:true}};
 }
 async function upstream(url,options={},fetcher=fetch,timeout=12000){const controller=new AbortController();let disconnect;const signal=options.signal;if(signal){if(signal.aborted)controller.abort();else{disconnect=()=>controller.abort();signal.addEventListener('abort',disconnect,{once:true})}}const timer=setTimeout(()=>controller.abort(),timeout);try{const r=await fetcher(url,{...options,redirect:'manual',signal:controller.signal});if(r.status>=300&&r.status<400){await r.body?.cancel();throw new RelayError(502,'NVR redirected the request. Check the configured protocol and port.','redirect')}return r}catch(e){if(e instanceof RelayError)throw e;throw new RelayError(502,e.name==='AbortError'?'NVR did not respond before the timeout.':'The hosted relay could not connect to the NVR. Check DDNS, forwarding, or certificate trust.','upstream')}finally{clearTimeout(timer);if(disconnect)signal.removeEventListener('abort',disconnect)}}
 async function readLimited(response,limit=1048576){const reader=response.body?.getReader();if(!reader)throw new RelayError(502,'NVR returned an empty response.','format');const chunks=[];let size=0;const timer=setTimeout(()=>reader.cancel(),12000);try{while(true){const r=await reader.read();if(r.done)break;size+=r.value.byteLength;if(size>limit){await reader.cancel();throw new RelayError(502,'NVR response exceeded the limit.','format')}chunks.push(r.value)}const all=new Uint8Array(size);let at=0;for(const b of chunks){all.set(b,at);at+=b.length}return all}finally{clearTimeout(timer);reader.releaseLock()}}
-async function command(env,cmd,param,token,fetcher){const u=new URL('/cgi-bin/api.cgi',origin(env));u.searchParams.set('cmd',cmd);if(token)u.searchParams.set('token',token);const r=await upstream(u.toString(),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify([{cmd,action:0,param}])},fetcher);if(!r.ok){await r.body?.cancel();throw new RelayError(502,'NVR returned HTTP '+r.status+'.','upstream')}let data;try{data=JSON.parse(decoder.decode(await readLimited(r)))}catch(e){if(e instanceof RelayError)throw e;throw new RelayError(502,'NVR response was not Reolink API JSON.','format')}const row=Array.isArray(data)?data[0]:null;if(!row||typeof row.code!=='number')throw new RelayError(502,'NVR returned an unrecognised API response.','format');if(row.code!==0){const n=Number(row.error?.rspCode);throw new RelayError(cmd==='Login'?401:400,(cmd==='Login'?'NVR rejected the login':'NVR rejected '+cmd)+(Number.isFinite(n)?' (code '+n+')':'')+'.','nvr')}return row.value||{}}
+async function command(env,cmd,param,token,fetcher){const u=new URL('/cgi-bin/api.cgi',origin(env));u.searchParams.set('cmd',cmd);if(token)u.searchParams.set('token',token);const r=await upstream(u.toString(),{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify([{cmd,action:0,param}])},fetcher);if(!r.ok){await r.body?.cancel();throw new RelayError(502,'NVR returned HTTP '+r.status+'.','upstream')}let data;try{data=JSON.parse(decoder.decode(await readLimited(r)))}catch(e){if(e instanceof RelayError)throw e;throw new RelayError(502,'NVR response was not Reolink API JSON.','format')}const row=Array.isArray(data)?data[0]:null;if(!row||typeof row.code!=='number')throw new RelayError(502,'NVR returned an unrecognised API response.','format');if(row.code!==0){const n=Number(row.error?.rspCode);throw new RelayError(cmd==='Login'?401:400,(cmd==='Login'?'NVR rejected the login':'NVR rejected '+cmd)+(Number.isFinite(n)?' (code '+n+')':'')+'.','nvr',n)}return row.value||{}}
 function channel(value){const c=Number(value);if(!Number.isInteger(c)||c<0||c>127)throw new RelayError(400,'Invalid camera channel.');return c}
 function quality(value){if(!['main','sub'].includes(value))throw new RelayError(400,'Choose main or sub stream.');return value}
 function validateTime(t){if(!t||!['year','mon','day','hour','min','sec'].every(k=>Number.isInteger(t[k])))throw new RelayError(400,'Invalid recording time.');if(t.year<2000||t.year>2200||t.mon<1||t.mon>12||t.day<1||t.day>31||t.hour<0||t.hour>23||t.min<0||t.min>59||t.sec<0||t.sec>59)throw new RelayError(400,'Invalid recording time.');return{year:t.year,mon:t.mon,day:t.day,hour:t.hour,min:t.min,sec:t.sec}}
@@ -197,7 +197,21 @@ export async function handleApi(request,env,fetcher=fetch){const url=new URL(req
   const ticket=await seal({sub:s.sub,origin:s.origin,token:s.token,source,exp:s.exp},env,'recording');
   return json({url:'/api/relay/recording?'+new URLSearchParams({ticket})});
  }
- if(path==='/api/relay/command'&&request.method==='POST'){const d=await body(request);const allowed=new Set(['GetDevInfo','GetChannelstatus','GetNetPort','GetEnc','Search']);if(!allowed.has(d.cmd))throw new RelayError(400,'This command is not allowed.');let param={};if(d.cmd==='GetEnc')param={channel:channel(d.param?.channel)};if(d.cmd==='Search'){const q=d.param?.Search;param={Search:{channel:channel(q?.channel),onlyStatus:0,streamType:quality(q?.streamType),StartTime:validateTime(q?.StartTime),EndTime:validateTime(q?.EndTime)}}}return json({value:await command(env,d.cmd,param,s.token,fetcher)})}
+ if(path==='/api/relay/command'&&request.method==='POST'){const d=await body(request);const allowed=new Set(['GetDevInfo','GetChannelstatus','GetNetPort','GetEnc','Search']);if(!allowed.has(d.cmd))throw new RelayError(400,'This command is not allowed.');let param={};if(d.cmd==='GetEnc')param={channel:channel(d.param?.channel)};if(d.cmd==='Search'){const q=d.param?.Search;param={Search:{channel:channel(q?.channel),onlyStatus:0,streamType:quality(q?.streamType),StartTime:validateTime(q?.StartTime),EndTime:validateTime(q?.EndTime)}}}try{
+  return json({value:await command(env,d.cmd,param,s.token,fetcher)});
+ }catch(error){
+  if(!(error instanceof RelayError)||error.nvrCode!==-6)throw error;
+ }
+ const renewal=await authenticate(request,env,s.username,s.password,fetcher);
+ try{
+  return json({value:await command(env,d.cmd,param,renewal.token,fetcher),...renewal.response});
+ }catch(error){
+  if(error instanceof RelayError&&error.nvrCode===-6){
+   throw new RelayError(502,'The NVR rejected a fresh login token. Try Reconnect or close other Reolink sessions and try again.','nvr-session',-6);
+  }
+  throw error;
+ }
+ }
  if(path==='/api/relay/snapshot'&&request.method==='GET'){const ch=channel(url.searchParams.get('channel'));const stream=quality(url.searchParams.get('stream')||'main');const u=new URL('/cgi-bin/api.cgi',origin(env));u.search=new URLSearchParams({cmd:'Snap',channel:String(ch),snapType:stream,token:s.token,rs:String(Date.now())});const r=await upstream(u.toString(),{},fetcher);if(!r.ok||!r.headers.get('Content-Type')?.startsWith('image/')){await r.body?.cancel();throw new RelayError(502,'NVR did not return a snapshot image.','snapshot')}return new Response(await readLimited(r,12582912),{headers:{...JSON_HEADERS,'Content-Type':r.headers.get('Content-Type')}})}
  if(path==='/api/relay/stream'&&request.method==='GET'){
   const ch=channel(url.searchParams.get('channel'));

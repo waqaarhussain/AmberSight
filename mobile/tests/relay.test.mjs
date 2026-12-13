@@ -154,3 +154,20 @@ test('remembered connection can restore after the browser cookie is missing',asy
  const blocked=await relayFetch(req('/api/relay/restore',{method:'POST',user:'another-owner',body:{rememberedConnection}}),env,()=>{throw Error('must not reach NVR')});
  assert.equal((await blocked.json()).authenticated,false);
 });
+
+test('a rejected NVR token is refreshed once and the original command is retried',async()=>{
+ const initial=await login();
+ const attempted=[];
+ const response=await relayFetch(req('/api/relay/command',{method:'POST',session:initial,body:{cmd:'GetChannelstatus'}}),env,async address=>{
+  const url=new URL(address);
+  attempted.push([url.searchParams.get('cmd'),url.searchParams.get('token')]);
+  if(attempted.length===1)return new Response(JSON.stringify([{code:1,error:{rspCode:-6}}]));
+  if(attempted.length===2)return apiResponse({Token:{name:'renewed-nvr-token'}});
+  return apiResponse({status:[]});
+ });
+ assert.equal(response.status,200);
+ assert.deepEqual(attempted,[['GetChannelstatus','upstream-token'],['Login',null],['GetChannelstatus','renewed-nvr-token']]);
+ const refreshed=await response.json();
+ assert.ok(refreshed.session);
+ assert.deepEqual(refreshed.value,{status:[]});
+});

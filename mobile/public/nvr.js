@@ -111,7 +111,13 @@ export class RelayNvrClient{
   saveRemembered(null);
   return result;
  }
- async request(cmd,param={}){if(!this.token)throw new NvrError('auth','Connect to the NVR first.');return(await this.call('/api/relay/command',{cmd,param})).value}
+ async request(cmd,param={}){
+  const previous=this.token;
+  if(!previous)throw new NvrError('auth','Connect to the NVR first.');
+  const data=await this.call('/api/relay/command',{cmd,param});
+  if(!this.closed&&this.token===previous&&data.authenticated&&data.session)this.acceptSession(data);
+  return data.value;
+ }
  async snapshot(channel,stream='main'){if(!this.token||this.closed)throw new NvrError('auth','Connect to the NVR first.');const c=new AbortController();this.controllers.add(c);const t=setTimeout(()=>c.abort(),15000);try{const r=await this.fetcher('/api/relay/snapshot?'+new URLSearchParams({channel,stream}),{credentials:'same-origin',cache:'no-store',headers:{'X-NVR-Session':this.token},signal:c.signal});if(!r.ok){let data={};try{data=await r.json()}catch{}throw new NvrError('snapshot',data.error||'The snapshot request failed.')}return await r.blob()}finally{clearTimeout(t);this.controllers.delete(c)}}
  flvURL(channel,stream,filename,start){if(!this.token||this.closed)throw new NvrError('auth','Connect to the NVR first.');return '/api/relay/stream?'+new URLSearchParams({channel,stream,rtmpPort:this.rtmpPort,...(filename?{recording:filename}:{}),...(start?{start}:{})})}
  mediaHeaders(){return{'X-NVR-Session':this.token}}

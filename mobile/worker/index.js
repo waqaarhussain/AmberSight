@@ -115,11 +115,15 @@ async function openFlv(url,stream,signal,fetcher){
 }
 async function serveRecording(request,url,env,fetcher){
  const media=await unseal(url.searchParams.get('ticket'),request,env,'recording');
- if(typeof media?.source!=='string'||typeof media?.token!=='string'){
+ if(typeof media?.token!=='string'||(!media.seek&&typeof media.source!=='string')){
   throw new RelayError(401,'Reopen the recording to renew its playback link.','recording');
  }
  const upstreamUrl=new URL('/cgi-bin/api.cgi',origin(env));
- upstreamUrl.search=new URLSearchParams({cmd:'Download',source:media.source,output:'recording.mp4',token:media.token});
+ upstreamUrl.search=media.seek
+  ?new URLSearchParams({cmd:'Playback',channel:String(media.seek.channel),start:media.seek.start,
+   type:media.seek.stream==='sub'?'1':'0',seek:String(media.seek.offset),
+   playbackTime:media.seek.start,token:media.token})
+  :new URLSearchParams({cmd:'Download',source:media.source,output:'recording.mp4',token:media.token});
  const range=request.headers.get('Range');
  if(range&&!/^bytes=(?:\d+-\d*|-\d+)$/.test(range))return new Response(null,{status:416});
  const remote=await upstream(upstreamUrl.toString(),{
@@ -134,7 +138,7 @@ async function serveRecording(request,url,env,fetcher){
  }
  if(!remote.ok){
   await remote.body?.cancel();
-  throw new RelayError(502,'NVR recording download returned HTTP '+remote.status+'.','recording');
+  throw new RelayError(502,'NVR '+(media.seek?'time jump':'recording download')+' returned HTTP '+remote.status+'.','recording');
  }
  const type=remote.headers.get('Content-Type')?.split(';')[0].trim();
  if(!remote.body||!['video/mp4','application/octet-stream'].includes(type)||(remote.status===206&&!contentRange)){
@@ -192,9 +196,21 @@ export async function handleApi(request,env,fetcher=fetch){const url=new URL(req
  if(path==='/api/relay/recording'&&request.method==='GET')return serveRecording(request,url,env,fetcher);
  const s=await session(request,env);
  if(path==='/api/relay/recording'&&request.method==='POST'){
-  const {source}=await body(request);
-  if(typeof source!=='string'||!source||source.length>1024||/[\r\n\0]/.test(source))throw new RelayError(400,'Missing or invalid NVR recording filename.','recording');
-  const ticket=await seal({sub:s.sub,origin:s.origin,token:s.token,source,exp:s.exp},env,'recording');
+  const {source,seek}=await body(request);
+  let recording;
+  if(seek){
+   if(seek.channel==null||typeof seek.start!=='string'||!/^\d{14}$/.test(seek.start)||
+      !Number.isInteger(seek.offset)||seek.offset<0||seek.offset>86400){
+    throw new RelayError(400,'Invalid NVR recording position.','recording');
+   }
+   recording={seek:{channel:channel(seek.channel),start:seek.start,stream:quality(seek.stream),offset:seek.offset}};
+  }else{
+   if(typeof source!=='string'||!source||source.length>1024||/[\r\n\0]/.test(source)){
+    throw new RelayError(400,'Missing or invalid NVR recording filename.','recording');
+   }
+   recording={source};
+  }
+  const ticket=await seal({sub:s.sub,origin:s.origin,token:s.token,...recording,exp:s.exp},env,'recording');
   return json({url:'/api/relay/recording?'+new URLSearchParams({ticket})});
  }
  if(path==='/api/relay/command'&&request.method==='POST'){const d=await body(request);const allowed=new Set(['GetDevInfo','GetChannelstatus','GetNetPort','GetEnc','Search']);if(!allowed.has(d.cmd))throw new RelayError(400,'This command is not allowed.');let param={};if(d.cmd==='GetEnc')param={channel:channel(d.param?.channel)};if(d.cmd==='Search'){const q=d.param?.Search;param={Search:{channel:channel(q?.channel),onlyStatus:0,streamType:quality(q?.streamType),StartTime:validateTime(q?.StartTime),EndTime:validateTime(q?.EndTime)}}}try{

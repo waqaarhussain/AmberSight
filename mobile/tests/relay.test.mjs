@@ -171,3 +171,22 @@ test('a rejected NVR token is refreshed once and the original command is retried
  assert.ok(refreshed.session);
  assert.deepEqual(refreshed.value,{status:[]});
 });
+
+test('a time jump uses the web console Playback parameters with the relay session',async()=>{
+ const session=await login();
+ const playback={channel:0,start:'20261213000000',stream:'sub',offset:605};
+ const issued=await relayFetch(req('/api/relay/recording',{method:'POST',session,body:{seek:playback}}),env);
+ assert.equal(issued.status,200);
+ const {url}=await issued.json();
+ const media=await relayFetch(req(url),env,async address=>{
+  const target=new URL(address);
+  assert.equal(target.pathname,'/cgi-bin/api.cgi');
+  assert.deepEqual(Object.fromEntries(target.searchParams),{
+   cmd:'Playback',channel:'0',start:'20261213000000',type:'1',seek:'605',
+   playbackTime:'20261213000000',token:'upstream-token'
+  });
+  return new Response('MP4 fixture',{headers:{'Content-Type':'video/mp4'}});
+ });
+ assert.equal(media.status,200);
+ assert.equal(await media.text(),'MP4 fixture');
+});

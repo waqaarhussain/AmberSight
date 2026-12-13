@@ -86,7 +86,7 @@ body.show-live-grid .content:has(#cameras.has-cameras) {
   min-height: 0;
 }
 .camera:not(:fullscreen, .camera-expanded) .camera-feed { height: 100%; aspect-ratio: auto; }
-.camera:not(:fullscreen, .camera-expanded) .camera-feed video { object-fit: cover; }
+.camera:not(:fullscreen, .camera-expanded) .camera-feed video { object-fit: contain; }
 .camera:not(:fullscreen, .camera-expanded) .camera-info {
   position: absolute;
   inset: auto 0 0;

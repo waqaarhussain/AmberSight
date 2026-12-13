@@ -20,6 +20,59 @@ async function command(env,cmd,param,token,fetcher){const u=new URL('/cgi-bin/ap
 function channel(value){const c=Number(value);if(!Number.isInteger(c)||c<0||c>127)throw new RelayError(400,'Invalid camera channel.');return c}
 function quality(value){if(!['main','sub'].includes(value))throw new RelayError(400,'Choose main or sub stream.');return value}
 function validateTime(t){if(!t||!['year','mon','day','hour','min','sec'].every(k=>Number.isInteger(t[k])))throw new RelayError(400,'Invalid recording time.');if(t.year<2000||t.year>2200||t.mon<1||t.mon>12||t.day<1||t.day>31||t.hour<0||t.hour>23||t.min<0||t.min>59||t.sec<0||t.sec>59)throw new RelayError(400,'Invalid recording time.');return{year:t.year,mon:t.mon,day:t.day,hour:t.hour,min:t.min,sec:t.sec}}
+async function openFlv(url,stream,signal,fetcher){
+ const response=await upstream(url.toString(),{headers:{Accept:'video/x-flv,*/*'},signal},fetcher,15000);
+ if(!response.ok){
+  await response.body?.cancel();
+  throw new RelayError(502,'NVR video endpoint returned HTTP '+response.status+'.','stream');
+ }
+ const reader=response.body?.getReader();
+ if(!reader)throw new RelayError(502,'NVR returned no video data.','stream');
+ async function readPrefix(){
+  const chunks=[];
+  let length=0;
+  while(length<3){
+   const part=await reader.read();
+   if(part.done)break;
+   chunks.push(part.value);
+   length+=part.value.length;
+  }
+  const bytes=new Uint8Array(length);
+  let offset=0;
+  for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length}
+  return bytes;
+ }
+ let prefix;
+ let timer;
+ try{
+  prefix=await Promise.race([readPrefix(),new Promise((_,reject)=>{
+   timer=setTimeout(()=>reject(new RelayError(504,'NVR returned no video bytes within 15 seconds.','stream-timeout')),15000);
+  })]);
+ }catch(error){
+  await reader.cancel().catch(()=>{});
+  throw error;
+ }finally{
+  clearTimeout(timer);
+ }
+ if(prefix[0]!==70||prefix[1]!==76||prefix[2]!==86){
+  await reader.cancel();
+  throw new RelayError(502,'NVR did not return an FLV feed for this stream.','stream');
+ }
+ const body=new ReadableStream({
+  start(controller){controller.enqueue(prefix)},
+  async pull(controller){
+   try{
+    const part=await reader.read();
+    if(part.done)controller.close();
+    else controller.enqueue(part.value);
+   }catch{
+    controller.error(new Error('NVR stream interrupted.'));
+   }
+  },
+  cancel(reason){return reader.cancel(reason)}
+ });
+ return new Response(body,{headers:{'Content-Type':'video/x-flv','Cache-Control':'no-store, no-transform','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Accel-Buffering':'no','X-AmberSight-Stream':stream}});
+}
 export async function handleApi(request,env,fetcher=fetch){const url=new URL(request.url);checkOrigin(request);const path=url.pathname;
  // Read-only connectivity check. Access is still restricted by the private Sites gate.
  if(path==='/api/relay/health'&&request.method==='GET'){try{const r=await upstream(new URL('/',origin(env)).toString(),{method:'GET'},fetcher,8000);const status=r.status;const bytes=await readLimited(r,2097152);const text=decoder.decode(bytes);return json({reachable:status===200&&/reolink/i.test(text),status,relay:true})}catch(e){return json({reachable:false,relay:true,error:e instanceof RelayError?e.message:'Connectivity check failed.'},502)}}
@@ -30,9 +83,29 @@ export async function handleApi(request,env,fetcher=fetch){const url=new URL(req
  if(path==='/api/relay/logout'&&request.method==='POST'){try{await command(env,'Logout',{},s.token,fetcher)}catch{}return json({signedOut:true})}
  if(path==='/api/relay/command'&&request.method==='POST'){const d=await body(request);const allowed=new Set(['GetDevInfo','GetChannelstatus','GetNetPort','GetEnc','Search']);if(!allowed.has(d.cmd))throw new RelayError(400,'This command is not allowed.');let param={};if(d.cmd==='GetEnc')param={channel:channel(d.param?.channel)};if(d.cmd==='Search'){const q=d.param?.Search;param={Search:{channel:channel(q?.channel),onlyStatus:0,streamType:quality(q?.streamType),StartTime:validateTime(q?.StartTime),EndTime:validateTime(q?.EndTime)}}}return json({value:await command(env,d.cmd,param,s.token,fetcher)})}
  if(path==='/api/relay/snapshot'&&request.method==='GET'){const ch=channel(url.searchParams.get('channel'));const stream=quality(url.searchParams.get('stream')||'main');const u=new URL('/cgi-bin/api.cgi',origin(env));u.search=new URLSearchParams({cmd:'Snap',channel:String(ch),snapType:stream,token:s.token,rs:String(Date.now())});const r=await upstream(u.toString(),{},fetcher);if(!r.ok||!r.headers.get('Content-Type')?.startsWith('image/')){await r.body?.cancel();throw new RelayError(502,'NVR did not return a snapshot image.','snapshot')}return new Response(await readLimited(r,12582912),{headers:{...JSON_HEADERS,'Content-Type':r.headers.get('Content-Type')}})}
- if(path==='/api/relay/stream'&&request.method==='GET'){const ch=channel(url.searchParams.get('channel'));const stream=quality(url.searchParams.get('stream')||'main');const rt=Number(url.searchParams.get('rtmpPort')||1935);if(!Number.isInteger(rt)||rt<1||rt>65535)throw new RelayError(400,'Invalid RTMP service port.');const filename=url.searchParams.get('recording');if(filename&&(!filename.length||filename.length>1024||/[\r\n\0]/.test(filename)))throw new RelayError(400,'Invalid recording name.');const u=new URL('/flv',origin(env));u.search=new URLSearchParams({port:String(rt),app:'bcs',stream:filename?'playback.bcs':`channel${ch}_${stream}.bcs`,...(filename?{channel:String(ch),type:stream==='main'?'0':'1',start:filename,seek:'0'}:{}),user:s.username,password:s.password});const r=await upstream(u.toString(),{method:'GET',headers:{'Accept':'video/x-flv,*/*'},signal:request.signal},fetcher,15000);if(!r.ok){await r.body?.cancel();throw new RelayError(502,'NVR video endpoint returned HTTP '+r.status+'.','stream')}const reader=r.body?.getReader();if(!reader)throw new RelayError(502,'NVR returned no video data.','stream');let first;let timer;try{const firstBytes=async()=>{const chunks=[];let total=0;while(total<3){const part=await reader.read();if(part.done)break;chunks.push(part.value);total+=part.value.length}const combined=new Uint8Array(total);let offset=0;for(const x of chunks){combined.set(x,offset);offset+=x.length}return {done:total===0,value:combined}};first=await Promise.race([firstBytes(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new RelayError(504,'NVR returned no video bytes within 15 seconds.','stream')),15000)})])}catch(e){await reader.cancel();throw e}finally{clearTimeout(timer)}if(first.done||first.value?.length<3||first.value[0]!==70||first.value[1]!==76||first.value[2]!==86){await reader.cancel();throw new RelayError(502,'NVR did not return an FLV stream. HTTP video may be unsupported or its authentication was rejected.','stream')}
-
- const streamed=new ReadableStream({start(c){c.enqueue(first.value)},async pull(c){try{const r=await reader.read();r.done?c.close():c.enqueue(r.value)}catch{c.error(new Error('NVR stream interrupted.'))}},cancel(reason){return reader.cancel(reason)}});return new Response(streamed,{headers:{'Content-Type':'video/x-flv','Cache-Control':'no-store, no-transform','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer','X-Accel-Buffering':'no','X-AmberSight-Stream':stream}})}
+ if(path==='/api/relay/stream'&&request.method==='GET'){
+  const ch=channel(url.searchParams.get('channel'));
+  const filename=url.searchParams.get('recording');
+  const profile=url.searchParams.get('stream')||'main';
+  const stream=profile==='ext'&&!filename?profile:quality(profile);
+  const rt=Number(url.searchParams.get('rtmpPort')||env.NVR_RTMP_PORT||1935);
+  if(!Number.isInteger(rt)||rt<1||rt>65535)throw new RelayError(400,'Invalid RTMP service port.');
+  if(filename&&(filename.length>1024||/[\r\n\0]/.test(filename)))throw new RelayError(400,'Invalid recording name.');
+  const u=new URL('/flv',origin(env));
+  u.search=new URLSearchParams({port:String(rt),app:'bcs',stream:filename?'playback.bcs':`channel${ch}_${stream}.bcs`,...(filename?{channel:String(ch),type:stream==='main'?'0':'1',start:filename,seek:'0'}:{})});
+  if(!filename){
+   u.searchParams.set('token',s.token);
+   try{
+    return await openFlv(u,stream,request.signal,fetcher);
+   }catch(error){
+    if(request.signal.aborted||!(error instanceof RelayError)||error.kind!=='stream')throw error;
+   }
+   u.searchParams.delete('token');
+  }
+  u.searchParams.set('user',s.username);
+  u.searchParams.set('password',s.password);
+  return openFlv(u,stream,request.signal,fetcher);
+ }
  throw new RelayError(404,'Relay route not found.');
 }
 export async function relayFetch(request,env,fetcher=fetch){try{return await handleApi(request,env,fetcher)}catch(e){if(e instanceof RelayError)return json({error:e.message,kind:e.kind},e.status);return json({error:'The relay could not complete this request.','kind':'internal'},500)}}

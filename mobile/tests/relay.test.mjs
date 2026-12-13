@@ -13,3 +13,35 @@ test('main stream is relayed unchanged, including split FLV header chunks',async
 test('HTML and API-error video bodies are refused rather than labelled video',async()=>{const session=await login();const r=await relayFetch(req('/api/relay/stream?channel=0&stream=main',{session}),env,async()=>new Response('<html>Login rejected</html>'));assert.equal(r.status,502);assert.match(await r.text(),/did not return an FLV/)});
 test('invalid channels, quality and methods cannot forward arbitrary requests',async()=>{const session=await login();for(const path of ['/api/relay/stream?channel=-1&stream=main','/api/relay/stream?channel=0&stream=unknown','/api/relay/stream?channel=0&stream=main&rtmpPort=90000']){const r=await relayFetch(req(path,{session}),env,()=>{throw Error('must not forward')});assert.equal(r.status,400)}});
 test('logout uses only existing upstream token',async()=>{const session=await login();let cmd;const r=await relayFetch(req('/api/relay/logout',{method:'POST',session}),env,async(u,o)=>{cmd=JSON.parse(o.body)[0].cmd;assert.equal(new URL(u).searchParams.get('token'),'upstream-token');return apiResponse({})});assert.equal(r.status,200);assert.equal(cmd,'Logout')});
+
+test('Balanced uses the ext live feed and sends the NVR token without a password', async () => {
+ const session = await login();
+ const response = await relayFetch(req('/api/relay/stream?channel=0&stream=ext', {session}), env, async address => {
+  const url = new URL(address);
+  assert.equal(url.searchParams.get('stream'), 'channel0_ext.bcs');
+  assert.equal(url.searchParams.get('port'), '1001');
+  assert.equal(url.searchParams.get('token'), 'upstream-token');
+  assert.equal(url.searchParams.has('password'), false);
+  return new Response('FLV sample');
+ });
+ assert.equal(response.status, 200);
+ assert.equal(await response.text(), 'FLV sample');
+});
+
+test('Fluent can fall back to legacy authentication after a rejected token request', async () => {
+ const session = await login();
+ let attempts = 0;
+ const response = await relayFetch(req('/api/relay/stream?channel=1&stream=sub', {session}), env, async address => {
+  const url = new URL(address);
+  assert.equal(url.searchParams.get('stream'), 'channel1_sub.bcs');
+  if (++attempts === 1) {
+   assert.equal(url.searchParams.get('token'), 'upstream-token');
+   return new Response(null, {status: 520});
+  }
+  assert.equal(url.searchParams.has('token'), false);
+  assert.equal(url.searchParams.get('password'), 'test-password');
+  return new Response('FLV sample');
+ });
+ assert.equal(await response.text(), 'FLV sample');
+ assert.equal(attempts, 2);
+});

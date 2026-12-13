@@ -1,11 +1,11 @@
 const STARTUP_TIMEOUT = 32000;
 const STALL_TIMEOUT = 12000;
-const AUTO_MAIN_TIMEOUT = 10000;
+const AUTO_BALANCED_TIMEOUT = 10000;
 
 function mediaMessage(type, detail, features) {
   if (type === 'MediaError') {
     if (/codec|format/i.test(detail) && !features.mseH265Playback) {
-      return 'Browser could not decode this format. Try Sub to check the video connection.';
+      return 'Browser could not decode this format. Try Fluent to check the video connection.';
     }
     return 'Video reached the player, but decoding failed.';
   }
@@ -87,7 +87,7 @@ export function createLiveGrid(container, report) {
       <div class="camera-info">
         <div class="camera-title"><h3></h3><button type="button" class="expand">Fullscreen</button></div>
         <div class="camera-actions">
-          <select><option value="auto">Auto</option><option value="main">Main</option><option value="sub">Sub</option></select>
+          <select><option value="auto">Auto</option><option value="ext">Balanced</option><option value="sub">Fluent</option><option value="main">Clear</option></select>
           <button type="button" class="camera-audio">Unmute</button>
           <button type="button" class="camera-retry" hidden>Retry</button>
         </div>
@@ -136,16 +136,16 @@ export function createLiveGrid(container, report) {
       }
     }
 
-    function start(profile = quality.value === 'sub' ? 'sub' : 'main', fallback = false) {
+    function start(profile = quality.value === 'auto' ? 'ext' : quality.value, fallback = false) {
       stop();
       retry.textContent = 'Retry';
       retry.onclick = () => start();
       const attempt = run;
-      const profileName = profile === 'main' ? 'Main' : 'Sub';
-      const wait = quality.value === 'auto' && profile === 'main' ? AUTO_MAIN_TIMEOUT : STARTUP_TIMEOUT;
+      const profileName = {main:'Clear', ext:'Balanced', sub:'Fluent'}[profile];
+      const wait = quality.value === 'auto' && profile === 'ext' ? AUTO_BALANCED_TIMEOUT : STARTUP_TIMEOUT;
       const engine = globalThis.mpegts;
       const features = engine?.getFeatureList();
-      show('connecting', fallback ? 'Main unavailable. Opening Sub…' : 'Opening ' + profileName + '…');
+      show('connecting', fallback ? 'Balanced unavailable. Opening Fluent…' : 'Opening ' + profileName + '…');
       if (!features?.mseLivePlayback) {
         show('error', 'This browser cannot play live HTTP-FLV in AmberSight.');
         return;
@@ -153,7 +153,7 @@ export function createLiveGrid(container, report) {
       let url;
       const fail = async (message, inspectRelay = false, statusCode) => {
         if (attempt !== run) return;
-        if (quality.value === 'auto' && profile === 'main' && statusCode !== 401 && statusCode !== 403) {
+        if (quality.value === 'auto' && profile === 'ext' && statusCode !== 401 && statusCode !== 403) {
           start('sub', true);
           return;
         }
@@ -194,7 +194,7 @@ export function createLiveGrid(container, report) {
           timeout = undefined;
           hasVideo = true;
           feed.classList.add('has-video');
-          show('playing', profileName + ' · ' + video.videoWidth + ' × ' + video.videoHeight + (fallback ? ' · Main unavailable' : ''));
+          show('playing', profileName + ' · ' + video.videoWidth + ' × ' + video.videoHeight + (fallback ? ' · Balanced unavailable' : ''));
         };
         video.onwaiting = video.onstalled = () => {
           if (!hasVideo || timeout) return;

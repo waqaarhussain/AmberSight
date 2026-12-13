@@ -3,7 +3,7 @@ import {createLiveGrid} from './live-grid.js';
 import{NvrClient,RelayNvrClient,addressURL}from'./nvr.js';
 const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];let client=null,generation=0,player=null,channels=[],recordingRequest=null,liveTimeout=null,zoom=1,pan={x:0,y:0};const diagnostics=[];
 let activeTab = 'connect';
-let channelRefresh, hourPlayback=null, hourClip=null, pendingTime=null, previewing=false, hourMessage='';
+let channelRefresh, hourPlayback=null, hourClip=null, pendingTime=null, previewing=false, hourMessage='', playAfterSeek=true;
 const liveGrid = createLiveGrid($('#camera-list'), (tiles, camera, state, message) => {
  const states = tiles.map(tile => tile.card.dataset.state);
  const playing = states.filter(value => value === 'playing').length;
@@ -30,7 +30,7 @@ function stopVideo(){
  player=null;
  if(current)current.destroy();
  const video=$('#video');
- video.onplaying=video.onended=video.onerror=video.ontimeupdate=video.onprogress=video.onloadedmetadata=video.ondurationchange=null;
+ video.onplaying=video.onended=video.onerror=video.ontimeupdate=video.onprogress=video.onloadedmetadata=video.ondurationchange=video.onseeked=video.onpause=null;
  video.pause();
  video.removeAttribute('src');
  video.load();
@@ -131,6 +131,9 @@ function closeRecording(){
  hourPlayback=hourClip=pendingTime=null;
  previewing=false;
  $('#hour-timeline').hidden=true;
+ $('#hour-target').hidden=true;
+ $('#video').controls=true;
+ ['#hour-play','#hour-audio','#hour-fullscreen'].forEach(id=>$(id).hidden=true);
  $('#recordings').classList.remove('show-recording');
  $('#player-panel').hidden=true;
 }
@@ -142,13 +145,47 @@ function timelinePosition(time){
  const offset=Math.min(HOUR-1,Math.max(0,Math.floor(time-hourPlayback.hour.start)));
  hourSeek.value=offset;
  const position=clock(hourPlayback.hour.start+offset);
- $('#hour-position').textContent=position;
+ $('#hour-position').textContent='Playing '+position;
  hourSeek.setAttribute('aria-valuetext',position);
 }
+function showTarget(time){
+ const label=$('#hour-target');
+ label.hidden=time===null;
+ label.textContent=time===null?'':'Jump to '+clock(time);
+}
+const hourVideo=$('#video');
+$('#hour-play').onclick=()=>{
+ if(pendingTime!==null){
+  pendingTime=null;
+  showTarget(null);
+  $('#hour-fullscreen').disabled=false;
+  updateHour();
+  hourVideo.play().catch(()=>{});
+ }else if(hourVideo.paused){
+  if(hourVideo.getAttribute('src')||player)hourVideo.play().catch(()=>{});
+  else if(hourPlayback)jumpTo(hourPlayback.hour.start+Number(hourSeek.value));
+ }else hourVideo.pause();
+};
+$('#hour-audio').onclick=()=>{
+ hourVideo.muted=!hourVideo.muted;
+ $('#hour-audio').textContent=hourVideo.muted?'Unmute':'Mute';
+};
+$('#hour-fullscreen').onclick=()=>{
+ if(pendingTime!==null)return;
+ if(hourVideo.webkitEnterFullscreen){
+  if(hourVideo.readyState)hourVideo.webkitEnterFullscreen();
+ }else hourVideo.requestFullscreen?.()?.catch(()=>{});
+};
 function openHour(cam,stream,hour){
  closeRecording();
  hourPlayback={cam,stream,hour};
  $('#hour-timeline').hidden=false;
+ $('#hour-position').textContent='Opening recording';
+ $('#video').controls=false;
+ ['#hour-play','#hour-audio','#hour-fullscreen'].forEach(id=>$(id).hidden=false);
+ $('#hour-audio').textContent=hourVideo.muted?'Unmute':'Mute';
+ playAfterSeek=true;
+ $('#hour-fullscreen').disabled=false;
  $('#hour-start').textContent=clock(hour.start).slice(0,5);
  $('#hour-end').textContent=clock(hour.start+HOUR).slice(0,5);
  $('#hour-coverage').replaceChildren(...hour.clips.map(clip=>{
@@ -161,17 +198,20 @@ function openHour(cam,stream,hour){
 }
 function jumpTo(time){
  if(!hourPlayback)return;
- timelinePosition(time);
+ showTarget(time);
  const clip=clipAt(hourPlayback.hour,time);
  if(!clip){
   stopVideo();
   hourClip=pendingTime=null;
+  $('#hour-position').textContent='No footage';
   $('#video-placeholder').textContent='No recording at '+clock(time);
   $('#video-state').textContent='Choose a marked part of the hour.';
   return;
  }
+ if(pendingTime===null&&recordingRequest)playAfterSeek=!$('#video').paused;
  pendingTime=time;
  if(clip!==hourClip||!recordingRequest){
+  $('#hour-position').textContent='Opening recording';
   hourClip=clip;
   void startVideo(hourPlayback.cam,clip.file,hourPlayback.stream);
  }else{
@@ -198,29 +238,44 @@ function updateHour(){
   const available=offset===0||[video.seekable,video.buffered].some(ranges=>
    Array.from({length:ranges.length},(_,i)=>i).some(i=>offset>=ranges.start(i)&&offset<ranges.end(i))
   );
-  if(!available||!video.readyState){
-   $('#video-state').textContent='Loading footage up to '+clock(pendingTime)+'…';
+  if(!available||!video.readyState||video.seeking){
+   if(video.readyState){
+    $('#hour-position').textContent='At '+clock(hourClip.start+video.currentTime);
+    if(!video.paused)video.pause();
+   }
+   $('#hour-play').textContent='Cancel jump';
+   $('#hour-fullscreen').disabled=true;
+   $('#video-state').textContent='Waiting for '+clock(pendingTime)+' to become seekable…';
    return;
   }
-  if(Math.abs(video.currentTime-offset)>0.25)video.currentTime=offset;
+  if(Math.abs(video.currentTime-offset)>0.25){
+   video.currentTime=offset;
+   if(video.seeking)return;
+  }
   pendingTime=null;
+  showTarget(null);
+  $('#hour-fullscreen').disabled=false;
   $('#video-state').textContent=hourMessage;
+  if(playAfterSeek&&video.paused)video.play().catch(()=>{});
  }
+ $('#hour-play').textContent=video.paused?'Play':'Pause';
  const time=hourClip.start+video.currentTime;
- if(!previewing&&!video.seeking)timelinePosition(time);
+ if(!previewing&&!video.seeking&&video.readyState)timelinePosition(time);
  if(time>=hourClip.to&&!video.seeking&&!video.paused)nextHourClip();
 }
 hourSeek.oninput=()=>{
  if(!hourPlayback)return;
  previewing=true;
- timelinePosition(hourPlayback.hour.start+Number(hourSeek.value));
+ const target=hourPlayback.hour.start+Number(hourSeek.value);
+ showTarget(target);
+ hourSeek.setAttribute('aria-valuetext',clock(target));
 };
 hourSeek.onchange=()=>{
  if(!hourPlayback)return;
  previewing=false;
  jumpTo(hourPlayback.hour.start+Number(hourSeek.value));
 };
-hourSeek.onpointercancel=()=>{previewing=false;updateHour()};
+hourSeek.onpointercancel=()=>{previewing=false;showTarget(pendingTime);updateHour()};
 
 async function startVideo(cam,file,stream){
  const active=client;
@@ -236,7 +291,8 @@ async function startVideo(cam,file,stream){
  const title=cam.name||'Camera '+(cam.channel+1);
  $('#player-title').textContent=hourPlayback?title+' · '+clock(hourPlayback.hour.start).slice(0,5):title+' · '+fileTime(file.StartTime);
  hourMessage=quality+' · Stored on NVR';
- video.ontimeupdate=video.onprogress=video.onloadedmetadata=video.ondurationchange=updateHour;
+ video.ontimeupdate=video.onprogress=video.onloadedmetadata=video.ondurationchange=video.onseeked=updateHour;
+ video.onpause=()=>{if(pendingTime===null)$('#hour-play').textContent='Play'};
  state.textContent='Opening '+quality+' recording…';
  placeholder.textContent='Waiting for video from your NVR…';
  zoom=1;
@@ -287,7 +343,7 @@ async function startVideo(cam,file,stream){
     placeholder.hidden=true;
     state.textContent='Still loading the recording from your NVR…';
    },25000);
-   video.play().catch(error=>{
+   if(!hourPlayback)video.play().catch(error=>{
     if(recordingRequest===controller&&error.name==='NotAllowedError'){
      placeholder.hidden=true;
      state.textContent='Tap Play to start the recording.';
@@ -360,7 +416,7 @@ async function startVideo(cam,file,stream){
   liveTimeout=setTimeout(()=>void fail('No recording video arrived within 32 seconds.',true),32000);
   current.load();
   if(player!==current)return;
-  current.play()?.catch(error=>{
+  if(!hourPlayback)current.play()?.catch(error=>{
    if(recordingRequest===controller&&error.name==='NotAllowedError'){
     clearTimeout(liveTimeout);
     state.textContent='Tap Play to start this recording.';
@@ -370,7 +426,7 @@ async function startVideo(cam,file,stream){
   void fail('The browser could not initialise the recording player.');
  }
 }
-$('#stop').onclick=()=>{stopVideo();pendingTime=null;$('#video-state').textContent='Stopped.'};
+$('#stop').onclick=()=>{stopVideo();pendingTime=null;showTarget(null);$('#hour-play').textContent='Play';$('#video-state').textContent='Stopped.'};
 function recordingStamp(time){
  if(!time)return null;
  const values=['year','mon','day','hour','min','sec'].map(key=>Number(time[key]));
@@ -381,7 +437,7 @@ function recordingStamp(time){
 function updateZoom(){zoom=Math.max(1,Math.min(6,zoom));const el=$('#video-wrap'),mx=el.clientWidth*(zoom-1)/2,my=el.clientHeight*(zoom-1)/2;pan.x=Math.max(-mx,Math.min(mx,pan.x));pan.y=Math.max(-my,Math.min(my,pan.y));$('#video').style.transform=`translate(${pan.x}px,${pan.y}px) scale(${zoom})`;$('#zoom').textContent=zoom.toFixed(1)+'×'}$('#zoom-in').onclick=()=>{zoom+=.5;updateZoom()};$('#zoom-out').onclick=()=>{zoom-=.5;updateZoom()};$('#reset').onclick=()=>{zoom=1;pan={x:0,y:0};updateZoom()};const pts=new Map();let distance=null;$('#video-wrap').addEventListener('pointerdown',e=>{pts.set(e.pointerId,{x:e.clientX,y:e.clientY});if(zoom>1||pts.size>1)$('#video-wrap').setPointerCapture(e.pointerId);distance=null});$('#video-wrap').addEventListener('pointermove',e=>{if(!pts.has(e.pointerId))return;const old=pts.get(e.pointerId);pts.set(e.pointerId,{x:e.clientX,y:e.clientY});const p=[...pts.values()];if(p.length===2){const d=Math.hypot(p[0].x-p[1].x,p[0].y-p[1].y);if(distance)zoom*=d/distance;distance=d}else if(zoom>1){pan.x+=e.clientX-old.x;pan.y+=e.clientY-old.y}updateZoom()});['pointerup','pointercancel','pointerleave'].forEach(type=>$('#video-wrap').addEventListener(type,e=>{pts.delete(e.pointerId);distance=null}));
 function timeObj(date,end=false){const [year,mon,day]=date.split('-').map(Number);return{year,mon,day,hour:end?23:0,min:end?59:0,sec:end?59:0}}function fileTime(t){return t?[t.hour,t.min,t.sec].map(n=>String(n).padStart(2,'0')).join(':'):'Time unavailable'}
 $('#search-form').onsubmit=async e=>{e.preventDefault();if(!client?.token){toast('Authenticate with your NVR first.');tab('connect');return}const active=client,run=generation,channel=+$('#record-camera').value,stream=$('#record-stream').value,day=$('#date').value;$('#search-button').disabled=true;$('#record-state').textContent='Searching your NVR…';$('#record-list').replaceChildren();closeRecording();try{const r=await active.request('Search',{Search:{channel,onlyStatus:0,streamType:stream,StartTime:timeObj(day),EndTime:timeObj(day,true)}});if(run!==generation)return;const files=r.SearchResult?.File||[];if(!Array.isArray(files))throw Error('Unrecognised recording list.');const hours=groupRecordingHours(files,day);$('#record-state').textContent=hours.length?hours.length+' recorded hour'+(hours.length===1?'':'s'):'NVR returned no playable hours for this date and stream.';hours.forEach(hour=>{const row=document.createElement('div');row.className='record';const div=document.createElement('div');const b=document.createElement('b');b.textContent=clock(hour.start).slice(0,5)+' – '+clock(hour.start+HOUR).slice(0,5);const p=document.createElement('p');p.textContent=(stream==='sub'?'Fluent':'Clear')+' · Stored on NVR';div.append(b,p);const open=document.createElement('button');open.textContent='Open hour';open.onclick=()=>{const cam=channels.find(camera=>camera.channel===channel);if(cam)openHour(cam,stream,hour)};row.append(div,open);$('#record-list').append(row)});note('Recording search succeeded')}catch(e){if(run===generation){$('#record-state').textContent=e.message;note('Recording search failed')}}finally{if(run===generation)$('#search-button').disabled=false}};
-$('#copy').onclick=async()=>{const f=window.mpegts?.getFeatureList?.()||{};const safe=['AmberSight v0.3.7','Secure context: '+window.isSecureContext,'Media Source: '+!!f.mseLivePlayback,'H265 player capability: '+!!f.mseH265Playback,...diagnostics].join('\n');try{await navigator.clipboard.writeText(safe);toast('Diagnostics copied. No password, token or stream URL included.')}catch{toast('Copy unavailable. Screenshot the connection checks instead.')}};
+$('#copy').onclick=async()=>{const f=window.mpegts?.getFeatureList?.()||{};const safe=['AmberSight v0.3.8','Secure context: '+window.isSecureContext,'Media Source: '+!!f.mseLivePlayback,'H265 player capability: '+!!f.mseH265Playback,...diagnostics].join('\n');try{await navigator.clipboard.writeText(safe);toast('Diagnostics copied. No password, token or stream URL included.')}catch{toast('Copy unavailable. Screenshot the connection checks instead.')}};
 if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});note('App ready');
 
 async function configureRelay(){

@@ -45,3 +45,34 @@ test('Fluent can fall back to legacy authentication after a rejected token reque
  assert.equal(await response.text(), 'FLV sample');
  assert.equal(attempts, 2);
 });
+
+test('NVR Fluent playback starts at the selected recording time using the session token', async () => {
+ const session=await login();
+ const path='/api/relay/stream?channel=1&stream=sub&start=20261212221500';
+ const response=await relayFetch(req(path,{session}),env,async address=>{
+  const params=new URL(address).searchParams;
+  assert.equal(params.get('stream'),'playback.bcs');
+  assert.equal(params.get('type'),'1');
+  assert.equal(params.get('channel'),'1');
+  assert.equal(params.get('start'),'20261212221500');
+  assert.equal(params.get('token'),'upstream-token');
+  return new Response('FLV from recording');
+ });
+ assert.equal(response.status,200);
+ assert.equal(await response.text(),'FLV from recording');
+});
+
+test('NVR playback retries older firmware using the original filename', async () => {
+ const session=await login();
+ const recording='archive/clip test.vref';
+ const query=new URLSearchParams({channel:'0',stream:'main',start:'20261212221500',recording});
+ const attempts=[];
+ const response=await relayFetch(req('/api/relay/stream?'+query,{session}),env,async address=>{
+  const params=new URL(address).searchParams;
+  attempts.push([params.get('start'),params.has('token')]);
+  assert.equal(params.get('type'),'0');
+  return params.get('start')===recording?new Response('FLV archive'):new Response(null,{status:520});
+ });
+ assert.deepEqual(attempts,[['20261212221500',true],['20261212221500',false],[recording,false]]);
+ assert.equal(await response.text(),'FLV archive');
+});

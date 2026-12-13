@@ -24,10 +24,10 @@ export class NvrClient{
   if(this.closed||!this.token)throw new NvrError('auth','Connect to the NVR first.');const u=new URL('/cgi-bin/api.cgi',this.base);u.search=new URLSearchParams({cmd:'Snap',channel:String(channel),snapType:stream,token:this.token,rs:String(Date.now())});
   const ctrl=new AbortController();this.controllers.add(ctrl);const t=setTimeout(()=>ctrl.abort(),12000);try{const r=await this.fetcher(u.toString(),{signal:ctrl.signal,mode:'cors',credentials:'omit',cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'});if(!r.ok||!r.headers.get('content-type')?.startsWith('image/'))throw new NvrError('snapshot','No snapshot image returned by the NVR.');return await r.blob()}catch(e){if(e instanceof NvrError)throw e;throw new NvrError('snapshot','Snapshot could not be read. Check browser permissions, HTTPS trust and NVR snapshot support.')}finally{clearTimeout(t);this.controllers.delete(ctrl)}
  }
- flvURL(channel,stream,filename){
+ flvURL(channel,stream,filename,start){
   if(this.closed||!this.token)throw new NvrError('auth','Connect to the NVR first.');
   // Upstream Reolink FLV uses user/password rather than the CGI token.
-  const u=new URL('/flv',this.base);u.search=new URLSearchParams({port:String(this.rtmpPort),app:'bcs',stream:filename?'playback.bcs':`channel${channel}_${stream}.bcs`,...(filename?{channel:String(channel),type:stream==='main'?'0':'1',start:filename,seek:'0'}:{}),user:this.user,password:this.password});return u.toString();
+  const u=new URL('/flv',this.base);u.search=new URLSearchParams({port:String(this.rtmpPort),app:'bcs',stream:filename?'playback.bcs':`channel${channel}_${stream}.bcs`,...(filename?{channel:String(channel),type:stream==='main'?'0':'1',start:start||filename,seek:'0'}:{}),user:this.user,password:this.password});return u.toString();
  }
  close(){this.closed=true;this.controllers.forEach(c=>c.abort());this.controllers.clear();this.token='';this.user='';this.password='';}
 }
@@ -68,7 +68,7 @@ export class RelayNvrClient{
  async login(){try{const d=await this.call('/api/relay/login',{username:this.user,password:this.password});if(!d.authenticated||!d.session)throw new NvrError('format','The relay returned no authenticated NVR session.');this.token=d.session;this.expiresAt=d.expiresAt;return d}finally{this.user='';this.password=''}}
  async request(cmd,param={}){if(!this.token)throw new NvrError('auth','Connect to the NVR first.');return(await this.call('/api/relay/command',{cmd,param})).value}
  async snapshot(channel,stream='main'){if(!this.token||this.closed)throw new NvrError('auth','Connect to the NVR first.');const c=new AbortController();this.controllers.add(c);const t=setTimeout(()=>c.abort(),15000);try{const r=await this.fetcher('/api/relay/snapshot?'+new URLSearchParams({channel,stream}),{credentials:'same-origin',cache:'no-store',headers:{'X-NVR-Session':this.token},signal:c.signal});if(!r.ok){let data={};try{data=await r.json()}catch{}throw new NvrError('snapshot',data.error||'The snapshot request failed.')}return await r.blob()}finally{clearTimeout(t);this.controllers.delete(c)}}
- flvURL(channel,stream,filename){if(!this.token||this.closed)throw new NvrError('auth','Connect to the NVR first.');return '/api/relay/stream?'+new URLSearchParams({channel,stream,rtmpPort:this.rtmpPort,...(filename?{recording:filename}:{})})}
+ flvURL(channel,stream,filename,start){if(!this.token||this.closed)throw new NvrError('auth','Connect to the NVR first.');return '/api/relay/stream?'+new URLSearchParams({channel,stream,rtmpPort:this.rtmpPort,...(filename?{recording:filename}:{}),...(start?{start}:{})})}
  mediaHeaders(){return{'X-NVR-Session':this.token}}
  close(){const token=this.token;this.closed=true;this.controllers.forEach(c=>c.abort());this.controllers.clear();this.token='';this.user='';this.password='';if(token)this.fetcher('/api/relay/logout',{method:'POST',mode:'same-origin',credentials:'same-origin',referrerPolicy:'same-origin',redirect:'manual',headers:{'X-NVR-Session':token},keepalive:true}).catch(()=>{})}
 }

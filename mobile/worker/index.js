@@ -86,24 +86,32 @@ export async function handleApi(request,env,fetcher=fetch){const url=new URL(req
  if(path==='/api/relay/stream'&&request.method==='GET'){
   const ch=channel(url.searchParams.get('channel'));
   const filename=url.searchParams.get('recording');
+  const stamp=url.searchParams.get('start');
+  const recorded=filename!==null||stamp!==null;
   const profile=url.searchParams.get('stream')||'main';
-  const stream=profile==='ext'&&!filename?profile:quality(profile);
+  const stream=profile==='ext'&&!recorded?profile:quality(profile);
   const rt=Number(url.searchParams.get('rtmpPort')||env.NVR_RTMP_PORT||1935);
   if(!Number.isInteger(rt)||rt<1||rt>65535)throw new RelayError(400,'Invalid RTMP service port.');
   if(filename&&(filename.length>1024||/[\r\n\0]/.test(filename)))throw new RelayError(400,'Invalid recording name.');
+  if(stamp!==null&&!/^\d{14}$/.test(stamp))throw new RelayError(400,'Invalid recording start time.');
+  if(recorded&&!stamp&&!filename)throw new RelayError(400,'Missing recording start time.');
   const u=new URL('/flv',origin(env));
-  u.search=new URLSearchParams({port:String(rt),app:'bcs',stream:filename?'playback.bcs':`channel${ch}_${stream}.bcs`,...(filename?{channel:String(ch),type:stream==='main'?'0':'1',start:filename,seek:'0'}:{})});
-  if(!filename){
-   u.searchParams.set('token',s.token);
-   try{
-    return await openFlv(u,stream,request.signal,fetcher);
-   }catch(error){
-    if(request.signal.aborted||!(error instanceof RelayError)||error.kind!=='stream')throw error;
-   }
-   u.searchParams.delete('token');
+  u.search=new URLSearchParams({port:String(rt),app:'bcs',stream:recorded?'playback.bcs':`channel${ch}_${stream}.bcs`,...(recorded?{channel:String(ch),type:stream==='main'?'0':'1',start:stamp||filename,seek:'0'}:{})});
+  u.searchParams.set('token',s.token);
+  try{
+   return await openFlv(u,stream,request.signal,fetcher);
+  }catch(error){
+   if(request.signal.aborted||!(error instanceof RelayError)||error.kind!=='stream')throw error;
   }
+  u.searchParams.delete('token');
   u.searchParams.set('user',s.username);
   u.searchParams.set('password',s.password);
+  try{
+   return await openFlv(u,stream,request.signal,fetcher);
+  }catch(error){
+   if(!stamp||!filename||stamp===filename||request.signal.aborted||!(error instanceof RelayError)||error.kind!=='stream')throw error;
+  }
+  u.searchParams.set('start',filename);
   return openFlv(u,stream,request.signal,fetcher);
  }
  throw new RelayError(404,'Relay route not found.');

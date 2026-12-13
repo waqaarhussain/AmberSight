@@ -1,6 +1,6 @@
 import {createLiveGrid} from './live-grid.js';
 import{NvrClient,RelayNvrClient,addressURL}from'./nvr.js';
-const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];let client=null,generation=0,player=null,channels=[],selected=null,playbackFile=null,liveTimeout=null,zoom=1,pan={x:0,y:0};const diagnostics=[];
+const $=s=>document.querySelector(s),$$=s=>[...document.querySelectorAll(s)];let client=null,generation=0,player=null,channels=[],recordingRequest=null,liveTimeout=null,zoom=1,pan={x:0,y:0};const diagnostics=[];
 let activeTab = 'connect';
 const liveGrid = createLiveGrid($('#camera-list'), (tiles, camera, state, message) => {
  const states = tiles.map(tile => tile.card.dataset.state);
@@ -10,17 +10,31 @@ const liveGrid = createLiveGrid($('#camera-list'), (tiles, camera, state, messag
  const summary = playing + ' of ' + states.length + ' cameras live';
  step('stream', playing ? 'pass' : errors === states.length ? 'fail' : 'busy', summary, false);
 });
-let relayConfig=null,remoteMode=true;let expectedResolution=null;
+let relayConfig=null,remoteMode=true;
 const today=new Date();$('#date').value=[today.getFullYear(),String(today.getMonth()+1).padStart(2,'0'),String(today.getDate()).padStart(2,'0')].join('-');
 function note(s){diagnostics.push(new Date().toISOString().slice(11,19)+' '+s);if(diagnostics.length>50)diagnostics.shift()}
 function toast(s){$('#toast').textContent=s;$('#toast').classList.add('show');clearTimeout(window.toastTimer);window.toastTimer=setTimeout(()=>$('#toast').classList.remove('show'),6500)}
-function tab(id){if(activeTab!==id){if(activeTab==='cameras')liveGrid.pause();if(activeTab==='recordings')stopVideo();activeTab=id;$$('.tab').forEach(x=>x.hidden=x.id!==id);if(id==='cameras')liveGrid.resume()}$$('[data-tab]').forEach(x=>x.classList.toggle('active',x.dataset.tab===id));document.title='AmberSight · '+({connect:'Connect',cameras:'Live view',recordings:'Recordings'})[id];window.scrollTo({top:0,behavior:'smooth'})}$$('[data-tab]').forEach(x=>x.onclick=()=>tab(x.dataset.tab));$$('[data-go]').forEach(x=>x.onclick=()=>tab(x.dataset.go));
+function tab(id){if(activeTab!==id){if(activeTab==='cameras')liveGrid.pause();if(activeTab==='recordings')stopVideo();activeTab=id;document.body.classList.toggle('show-live-grid',id==='cameras');$$('.tab').forEach(x=>x.hidden=x.id!==id);if(id==='cameras')liveGrid.resume()}$$('[data-tab]').forEach(x=>x.classList.toggle('active',x.dataset.tab===id));document.title='AmberSight · '+({connect:'Connect',cameras:'Live view',recordings:'Recordings'})[id];window.scrollTo({top:0,behavior:'smooth'})}$$('[data-tab]').forEach(x=>x.onclick=()=>tab(x.dataset.tab));$$('[data-go]').forEach(x=>x.onclick=()=>tab(x.dataset.go));
 function step(name,state,text,log=true){const row=$(`[data-step=${name}]`);row.dataset.state=state;row.querySelector('small').textContent=text;row.querySelector('em').textContent=({pass:'✓',fail:'!',busy:'…',waiting:'○'})[state];if(log)note(name+': '+state+' · '+text)}
 function result(text,error=false){$('#result').textContent=text;$('#result').classList.toggle('error',error)}
 function chooseMode(remote){remoteMode=remote;$('#remote').classList.toggle('chosen',remote);$('#local').classList.toggle('chosen',!remote);$('#scan').hidden=remote;$('#address').readOnly=remote;$('#protocol').disabled=remote;$('#port').readOnly=remote;if(remote&&relayConfig){$('#address').value=relayConfig.host;$('#protocol').value=relayConfig.protocol;$('#port').value=relayConfig.port;}else if(!remote){$('#address').value='192.168.4.80';$('#protocol').value='http';$('#port').value=1002;}$('#http-note').hidden=true;$('#context-note').textContent=remote?'The hosted relay connects to your NVR through DDNS. Your phone uses this site’s HTTPS connection.':'Direct local mode still depends on browser CORS, network permissions and certificate trust.';}$('#local').onclick=()=>chooseMode(false);$('#remote').onclick=()=>chooseMode(true);
 $('#protocol').onchange=()=>{$('#port').value=$('#protocol').value==='https'?443:80;$('#http-note').hidden=$('#protocol').value!=='http'};$('#show-password').onclick=()=>{const showing=$('#password').type==='password';$('#password').type=showing?'text':'password';$('#show-password').textContent=showing?'Hide':'Show';$('#show-password').setAttribute('aria-label',showing?'Hide password':'Show password')};$('#scan').onclick=()=>toast('ONVIF discovery needs UDP, which this PWA cannot use. Enter the NVR’s local IP for this test.');$('#about').onclick=()=>toast('Real Reolink connection test. No simulated cameras. No password storage. Private hosted relay.');
-function stopVideo(){clearTimeout(liveTimeout);if(player){try{player.pause();player.unload();player.detachMediaElement();player.destroy()}catch{}player=null}$('#video').pause();$('#video').removeAttribute('src');$('#video').load();$('#video-placeholder').hidden=false;$('#video-placeholder').textContent='Video stopped.'}
-function clearSession(){generation++;stopVideo();liveGrid.setChannels([], null);if(client){client.close();client=null}channels=[];selected=null;playbackFile=null;$('#record-list').replaceChildren();$('#record-camera').replaceChildren(new Option('Connect NVR first',''));$('#camera-empty').hidden=false;$('#player-panel').hidden=true;$('#disconnect').hidden=true;$('#side-state').textContent='Not connected';$('#device-description').textContent='Connect your NVR to load its cameras.';$('#password').value='';$('#password').type='password';$('#show-password').textContent='Show';$('#connect-button').disabled=false;$('#overall').textContent='WAITING';$('#record-state').textContent='';$('#video-state').textContent=''}
+function stopVideo(){
+ clearTimeout(liveTimeout);
+ recordingRequest?.abort();
+ recordingRequest=null;
+ const current=player;
+ player=null;
+ if(current)current.destroy();
+ const video=$('#video');
+ video.onplaying=video.onended=null;
+ video.pause();
+ video.removeAttribute('src');
+ video.load();
+ $('#video-placeholder').hidden=false;
+ $('#video-placeholder').textContent='Video stopped.';
+}
+function clearSession(){generation++;stopVideo();liveGrid.setChannels([], null);if(client){client.close();client=null}channels=[];$('#search-button').disabled=false;$('#record-list').replaceChildren();$('#record-camera').replaceChildren(new Option('Connect NVR first',''));$('#camera-empty').hidden=false;$('#player-panel').hidden=true;$('#disconnect').hidden=true;$('#side-state').textContent='Not connected';$('#device-description').textContent='Connect your NVR to load its cameras.';$('#password').value='';$('#password').type='password';$('#show-password').textContent='Show';$('#connect-button').disabled=false;$('#overall').textContent='WAITING';$('#record-state').textContent='';$('#video-state').textContent=''}
 $('#disconnect').onclick=()=>{clearSession();['login','device','channels','stream'].forEach(s=>step(s,'waiting','Not connected'));result('Disconnected. Credentials cleared from the app.');note('Session cleared')};
 $('#login-form').onsubmit=async e=>{e.preventDefault();const user=$('#username').value.trim(),password=$('#password').value;let base;try{base=addressURL($('#address').value,$('#protocol').value,$('#port').value)}catch(err){result(err.message,true);return}clearSession();const run=generation;client=remoteMode?new RelayNvrClient(base,user,password):new NvrClient(base,user,password);const active=client;if(remoteMode&&relayConfig?.rtmpPort)active.rtmpPort=relayConfig.rtmpPort;$('#connect-button').disabled=true;$('#disconnect').hidden=false;$('#overall').textContent='CONNECTING';['device','channels','stream'].forEach(s=>step(s,'waiting','Waiting for authentication'));step('login','busy','Sending a real login request');result(remoteMode?'Contacting your NVR through the hosted relay…':'Contacting your NVR directly…');note(remoteMode?'Transport: HTTPS to hosted relay; '+relayConfig?.protocol?.toUpperCase()+' to NVR':'Direct browser connection');
  try{await active.login();if(run!==generation)return;step('login','pass','NVR issued a session token');$('#overall').textContent='AUTHENTICATED';$('#side-state').textContent='Authenticated';result('Login confirmed by the NVR. Reading device information and cameras…');
@@ -32,16 +46,109 @@ function renderCameras(){
  const selector = $('#record-camera');
  selector.replaceChildren(...channels.map(cam => new Option(cam.name || 'Camera ' + (cam.channel + 1), cam.channel)));
  $('#camera-empty').hidden = channels.length > 0;
+ $('#camera-list').style.setProperty('--camera-rows', Math.max(1, Math.ceil(channels.length / 2)));
+ $('#cameras').classList.toggle('has-cameras', channels.length > 0);
  liveGrid.setChannels(channels, client);
  if (activeTab === 'cameras') liveGrid.resume();
 }
-function startVideo(cam,file=null,quality=null){if(!client)return;stopVideo();selected=cam;playbackFile=file;if(quality)$('#stream-quality').value=quality;const stream=$('#stream-quality').value;expectedResolution=null;$('#player-panel').hidden=false;$('#player-title').textContent=(file?'Recording · ':'')+(cam.name||'Camera '+(cam.channel+1));$('#video-state').textContent='Opening '+stream+' stream…';$('#video-placeholder').textContent='Waiting for video from your NVR…';zoom=1;pan={x:0,y:0};updateZoom();if(!window.mpegts||!mpegts.getFeatureList().mseLivePlayback){$('#video-state').textContent='This browser does not expose the Media Source support required by this HTTP-FLV player.';step('stream','fail','Browser player support unavailable');return}const run=generation;const active=client;const url=active.flvURL(cam.channel,stream,file?.name);active.request('GetEnc',{channel:cam.channel}).then(data=>{if(run!==generation||client!==active)return;const enc=data.Enc?.[stream+'Stream'];if(enc?.width&&enc?.height)expectedResolution=enc.width+' × '+enc.height;}).catch(()=>{});mpegts.LoggingControl.enableAll=false;mpegts.LoggingControl.enableCallback=false;
- try{player=mpegts.createPlayer({type:'flv',isLive:!file,url,hasAudio:true,hasVideo:true,cors:true,withCredentials:false},{enableWorker:false,enableStashBuffer:false,lazyLoad:false,autoCleanupSourceBuffer:true,referrerPolicy:'no-referrer',headers:active.mediaHeaders?.()||{}});const current=player;player.on(mpegts.Events.ERROR,(type,detail)=>{if(run!==generation||player!==current)return;clearTimeout(liveTimeout);const kind=String(type).replace(/[^a-zA-Z_]/g,'').slice(0,40);$('#video-state').textContent='Video could not start ('+kind+'). Login may still be valid. The browser may have blocked the stream, or the NVR output / codec may be unsupported.';$('#video-placeholder').hidden=false;$('#video-placeholder').textContent='No playable video received.';step('stream','fail','Player error: '+kind);note('Video failure · '+String(detail).replace(/[^a-zA-Z_]/g,'').slice(0,40));});player.attachMediaElement($('#video'));player.load();const p=player.play();if(p?.catch)p.catch(()=>{if(player===current)$('#video-state').textContent='Tap Play on the video to begin playback.'});liveTimeout=setTimeout(()=>{if(player===current&&$('#video').readyState<2){$('#video-state').textContent='No decoded video after 15 seconds. Check HTTP-FLV support, codec compatibility and browser restrictions.';step('stream','fail','No decoded video within 15 seconds')}},15000);note('Requested '+stream+' '+(file?'recording':'live')+' on channel '+cam.channel);$('#player-panel').scrollIntoView({behavior:'smooth',block:'start'})}catch{step('stream','fail','Could not initialise player');$('#video-state').textContent='The browser could not initialise the HTTP-FLV player.'}}
-$('#video').onplaying=()=>{clearTimeout(liveTimeout);$('#video-placeholder').hidden=true;$('#video-state').textContent=(playbackFile?'Recording':'Live video')+' playing · '+$('#stream-quality').value+' stream · '+$('#video').videoWidth+' × '+$('#video').videoHeight;step('stream','pass','Decoded '+$('#video').videoWidth+' × '+$('#video').videoHeight+(expectedResolution?' · NVR setting '+expectedResolution:''));};$('#video').onerror=()=>{if(player)note('HTML video reported a decoding error')};$('#stop').onclick=()=>{stopVideo();$('#video-state').textContent='Stopped.'};$('#stream-quality').onchange=()=>{if(selected)startVideo(selected,playbackFile)};
+function startVideo(cam,file,stream){
+ const active=client;
+ if(!active)return;
+ stopVideo();
+ const video=$('#video');
+ const placeholder=$('#video-placeholder');
+ const state=$('#video-state');
+ const quality=stream==='sub'?'Fluent':'Clear';
+ $('#player-panel').hidden=false;
+ $('#player-title').textContent=(cam.name||'Camera '+(cam.channel+1))+' · '+fileTime(file.StartTime);
+ state.textContent='Opening '+quality+' recording…';
+ placeholder.textContent='Waiting for video from your NVR…';
+ zoom=1;
+ pan={x:0,y:0};
+ updateZoom();
+ $('#player-panel').scrollIntoView({behavior:'smooth',block:'start'});
+ const engine=window.mpegts;
+ if(!engine?.getFeatureList().mseLivePlayback){
+  placeholder.textContent='This browser cannot open HTTP-FLV recordings.';
+  state.textContent=placeholder.textContent;
+  return;
+ }
+ const start=recordingStamp(file.StartTime);
+ const url=new URL(active.flvURL(cam.channel,stream,file.name||null,start),location.href).href;
+ const controller=new AbortController();
+ recordingRequest=controller;
+ let failed=false;
+ const present=message=>{
+  state.textContent=message;
+  placeholder.hidden=false;
+  placeholder.textContent='Recording unavailable';
+  note(quality+' recording · '+message);
+ };
+ async function fail(message,network=false){
+  if(recordingRequest!==controller||failed)return;
+  failed=true;
+  clearTimeout(liveTimeout);
+  const broken=player;
+  player=null;
+  broken?.destroy();
+  video.onplaying=video.onended=null;
+  present(message);
+  if(!network||!active.isRelay)return;
+  const timer=setTimeout(()=>controller.abort(),32000);
+  try{
+   const response=await active.fetcher(url,{mode:'same-origin',credentials:'same-origin',cache:'no-store',redirect:'manual',headers:active.mediaHeaders(),signal:controller.signal});
+   if(!response.ok&&response.headers.get('Content-Type')?.startsWith('application/json')){
+    const details=await response.json();
+    if(recordingRequest===controller&&typeof details.error==='string')present(details.error);
+   }else{
+    await response.body?.cancel();
+   }
+  }catch{}finally{
+   clearTimeout(timer);
+  }
+ }
+ try{
+  player=engine.createPlayer({
+   type:'flv',isLive:false,url,hasVideo:true,hasAudio:true,cors:!active.isRelay,
+   withCredentials:!!active.isRelay,referrerPolicy:active.isRelay?'same-origin':'no-referrer'
+  },{enableWorker:false,lazyLoad:false,headers:active.mediaHeaders?.()||{}});
+  const current=player;
+  current.on(engine.Events.ERROR,type=>{
+   const network=type==='NetworkError';
+   void fail(network?'The relay could not open this NVR recording.':'The browser could not decode the '+quality+' recording.',network);
+  });
+  video.onplaying=()=>{
+   clearTimeout(liveTimeout);
+   placeholder.hidden=true;
+   state.textContent=quality+' · '+video.videoWidth+' × '+video.videoHeight+' · Stored on NVR';
+  };
+  video.onended=()=>{state.textContent='Recording ended.'};
+  current.attachMediaElement(video);
+  liveTimeout=setTimeout(()=>void fail('No recording video arrived within 32 seconds.',true),32000);
+  current.load();
+  if(player!==current)return;
+  current.play()?.catch(error=>{
+   if(recordingRequest===controller&&error.name==='NotAllowedError'){
+    clearTimeout(liveTimeout);
+    state.textContent='Tap Play to start this recording.';
+   }
+  });
+ }catch{
+  void fail('The browser could not initialise the recording player.');
+ }
+}
+$('#stop').onclick=()=>{stopVideo();$('#video-state').textContent='Stopped.'};
+function recordingStamp(time){
+ if(!time)return null;
+ const values=['year','mon','day','hour','min','sec'].map(key=>Number(time[key]));
+ if(values.some(value=>!Number.isInteger(value)))return null;
+ const stamp=values.map((value,index)=>String(value).padStart(index===0?4:2,'0')).join('');
+ return /^\d{14}$/.test(stamp)?stamp:null;
+}
 function updateZoom(){zoom=Math.max(1,Math.min(6,zoom));const el=$('#video-wrap'),mx=el.clientWidth*(zoom-1)/2,my=el.clientHeight*(zoom-1)/2;pan.x=Math.max(-mx,Math.min(mx,pan.x));pan.y=Math.max(-my,Math.min(my,pan.y));$('#video').style.transform=`translate(${pan.x}px,${pan.y}px) scale(${zoom})`;$('#zoom').textContent=zoom.toFixed(1)+'×'}$('#zoom-in').onclick=()=>{zoom+=.5;updateZoom()};$('#zoom-out').onclick=()=>{zoom-=.5;updateZoom()};$('#reset').onclick=()=>{zoom=1;pan={x:0,y:0};updateZoom()};const pts=new Map();let distance=null;$('#video-wrap').addEventListener('pointerdown',e=>{pts.set(e.pointerId,{x:e.clientX,y:e.clientY});if(zoom>1||pts.size>1)$('#video-wrap').setPointerCapture(e.pointerId);distance=null});$('#video-wrap').addEventListener('pointermove',e=>{if(!pts.has(e.pointerId))return;const old=pts.get(e.pointerId);pts.set(e.pointerId,{x:e.clientX,y:e.clientY});const p=[...pts.values()];if(p.length===2){const d=Math.hypot(p[0].x-p[1].x,p[0].y-p[1].y);if(distance)zoom*=d/distance;distance=d}else if(zoom>1){pan.x+=e.clientX-old.x;pan.y+=e.clientY-old.y}updateZoom()});['pointerup','pointercancel','pointerleave'].forEach(type=>$('#video-wrap').addEventListener(type,e=>{pts.delete(e.pointerId);distance=null}));
 function timeObj(date,end=false){const [year,mon,day]=date.split('-').map(Number);return{year,mon,day,hour:end?23:0,min:end?59:0,sec:end?59:0}}function fileTime(t){return t?[t.hour,t.min,t.sec].map(n=>String(n).padStart(2,'0')).join(':'):'Time unavailable'}
-$('#search-form').onsubmit=async e=>{e.preventDefault();if(!client?.token){toast('Authenticate with your NVR first.');tab('connect');return}const active=client,run=generation,channel=+$('#record-camera').value,stream=$('#record-stream').value;$('#search-button').disabled=true;$('#record-state').textContent='Searching your NVR…';$('#record-list').replaceChildren();try{const r=await active.request('Search',{Search:{channel,onlyStatus:0,streamType:stream,StartTime:timeObj($('#date').value),EndTime:timeObj($('#date').value,true)}});if(run!==generation)return;const files=r.SearchResult?.File||[];if(!Array.isArray(files))throw Error('Unrecognised recording list.');$('#record-state').textContent=files.length?files.length+' recordings returned by the NVR. Showing up to 100.':'NVR returned no recordings for this date and stream.';files.slice(0,100).forEach(file=>{const row=document.createElement('div');row.className='record';const div=document.createElement('div');const b=document.createElement('b');b.textContent=fileTime(file.StartTime)+' – '+fileTime(file.EndTime);const p=document.createElement('p');p.textContent=stream+' stream · stored on NVR';div.append(b,p);const open=document.createElement('button');open.textContent='Open recording';open.disabled=typeof file.name!=='string';open.onclick=()=>{tab('recordings');const cam=channels.find(c=>c.channel===channel);if(cam)startVideo(cam,file,stream)};row.append(div,open);$('#record-list').append(row)});note('Recording search succeeded')}catch(e){if(run===generation){$('#record-state').textContent=e.message;note('Recording search failed')}}finally{$('#search-button').disabled=false}};
-$('#copy').onclick=async()=>{const f=window.mpegts?.getFeatureList?.()||{};const safe=['AmberSight live grid v0.3.2','Secure context: '+window.isSecureContext,'Media Source: '+!!f.mseLivePlayback,'H265 player capability: '+!!f.mseH265Playback,...diagnostics].join('\n');try{await navigator.clipboard.writeText(safe);toast('Diagnostics copied. No password, token or stream URL included.')}catch{toast('Copy unavailable. Screenshot the connection checks instead.')}};
+$('#search-form').onsubmit=async e=>{e.preventDefault();if(!client?.token){toast('Authenticate with your NVR first.');tab('connect');return}const active=client,run=generation,channel=+$('#record-camera').value,stream=$('#record-stream').value;$('#search-button').disabled=true;$('#record-state').textContent='Searching your NVR…';$('#record-list').replaceChildren();stopVideo();$('#player-panel').hidden=true;try{const r=await active.request('Search',{Search:{channel,onlyStatus:0,streamType:stream,StartTime:timeObj($('#date').value),EndTime:timeObj($('#date').value,true)}});if(run!==generation)return;const files=r.SearchResult?.File||[];if(!Array.isArray(files))throw Error('Unrecognised recording list.');$('#record-state').textContent=files.length?files.length+' recordings returned by the NVR. Showing up to 100.':'NVR returned no recordings for this date and stream.';files.slice(0,100).forEach(file=>{const row=document.createElement('div');row.className='record';const div=document.createElement('div');const b=document.createElement('b');b.textContent=fileTime(file.StartTime)+' – '+fileTime(file.EndTime);const p=document.createElement('p');p.textContent=(stream==='sub'?'Fluent':'Clear')+' · Stored on NVR';div.append(b,p);const open=document.createElement('button');open.textContent='Open recording';open.disabled=!recordingStamp(file.StartTime)&&!file.name;open.onclick=()=>{tab('recordings');const cam=channels.find(c=>c.channel===channel);if(cam)startVideo(cam,file,stream)};row.append(div,open);$('#record-list').append(row)});note('Recording search succeeded')}catch(e){if(run===generation){$('#record-state').textContent=e.message;note('Recording search failed')}}finally{if(run===generation)$('#search-button').disabled=false}};
+$('#copy').onclick=async()=>{const f=window.mpegts?.getFeatureList?.()||{};const safe=['AmberSight v0.3.3','Secure context: '+window.isSecureContext,'Media Source: '+!!f.mseLivePlayback,'H265 player capability: '+!!f.mseH265Playback,...diagnostics].join('\n');try{await navigator.clipboard.writeText(safe);toast('Diagnostics copied. No password, token or stream URL included.')}catch{toast('Copy unavailable. Screenshot the connection checks instead.')}};
 if('serviceWorker'in navigator)navigator.serviceWorker.register('/sw.js').catch(()=>{});note('App ready');
 
 async function configureRelay(){try{const r=await fetch('/api/relay/config',{credentials:'same-origin',cache:'no-store'});if(!r.ok)throw Error();relayConfig=await r.json();chooseMode(true);$('#context-note').textContent='Remote connection ready. Phone → hosted relay → NVR. '+relayConfig.transport+'.';note('Hosted relay configured');}catch{$('#connect-button').disabled=true;result('The hosted relay configuration could not be loaded. Refresh this page and sign in with ChatGPT.',true);note('Relay configuration unavailable')}}configureRelay();

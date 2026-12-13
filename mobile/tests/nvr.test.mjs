@@ -20,3 +20,23 @@ test('relay POST preserves its same-origin context and never follows redirects w
   await assert.rejects(client.login(), { kind: 'site-redirect' });
   assert.equal(client.password, '');
 });
+
+test('default fetch uses the global receiver required by browsers', async () => {
+  const { NvrClient, RelayNvrClient } = await import('../public/nvr.js');
+  const original = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = function (url) {
+    if (this !== globalThis) throw new TypeError('Illegal invocation');
+    calls++;
+    return Promise.resolve(new Response(JSON.stringify(url === '/api/relay/login'
+      ? { authenticated: true, session: 'relay-session' }
+      : [{ code: 0, value: { Token: { name: 'direct-session' } } }])));
+  };
+  try {
+    await new RelayNvrClient('', 'viewer', 'test-password').login();
+    await new NvrClient('https://nvr.example', 'viewer', 'test-password').login();
+    assert.equal(calls, 2);
+  } finally {
+    globalThis.fetch = original;
+  }
+});

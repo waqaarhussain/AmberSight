@@ -6,7 +6,7 @@ export function addressURL(raw,protocol,port){
  if(!full){if(!Number.isInteger(+port)||+port<1||+port>65535)throw new NvrError('address','Port must be between 1 and 65535.');u.port=String(port)}return u.origin;
 }
 export class NvrClient{
- constructor(base,user,password,fetcher=fetch){this.base=base;this.user=user;this.password=password;this.token='';this.fetcher=fetcher;this.controllers=new Set();this.rtmpPort=1935;this.closed=false;}
+ constructor(base,user,password,fetcher=globalThis.fetch.bind(globalThis)){this.base=base;this.user=user;this.password=password;this.token='';this.fetcher=fetcher;this.controllers=new Set();this.rtmpPort=1935;this.closed=false;}
  async request(cmd,param={},auth=true){
   if(this.closed)throw new NvrError('cancelled','Connection closed.');
   const url=new URL('/cgi-bin/api.cgi',this.base);url.searchParams.set('cmd',cmd);if(auth){if(!this.token)throw new NvrError('auth','Connect to the NVR first.');url.searchParams.set('token',this.token)}
@@ -33,7 +33,7 @@ export class NvrClient{
 }
 
 export class RelayNvrClient{
- constructor(base,user,password,fetcher=fetch){this.base=base;this.user=user;this.password=password;this.fetcher=fetcher;this.token='';this.rtmpPort=1935;this.closed=false;this.controllers=new Set();this.isRelay=true;}
+ constructor(base,user,password,fetcher=globalThis.fetch.bind(globalThis)){this.base=base;this.user=user;this.password=password;this.fetcher=fetcher;this.token='';this.rtmpPort=1935;this.closed=false;this.controllers=new Set();this.isRelay=true;}
  async call(path, body){
   if(this.closed)throw new NvrError('cancelled','Connection closed.');
   const controller=new AbortController();

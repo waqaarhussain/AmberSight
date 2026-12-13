@@ -95,6 +95,7 @@ export function createLiveGrid(container, report) {
     card.className = 'camera';
     card.innerHTML = `
       <div class="camera-feed">
+        <canvas class="camera-backdrop" width="24" height="16" aria-hidden="true"></canvas>
         <video playsinline muted disableRemotePlayback></video>
         <span class="feed-placeholder">Connecting…</span>
       </div>
@@ -112,6 +113,8 @@ export function createLiveGrid(container, report) {
     label.textContent = name;
     const video = card.querySelector('video');
     const feed = card.querySelector('.camera-feed');
+    const backdrop = card.querySelector('.camera-backdrop');
+    const backdropContext = backdrop.getContext('2d', {alpha:false});
     const placeholder = card.querySelector('.feed-placeholder');
     const quality = card.querySelector('select');
     const expand = card.querySelector('.expand');
@@ -127,6 +130,15 @@ export function createLiveGrid(container, report) {
     let run = 0;
     let hasVideo = false;
     let statistics = null;
+
+    function updateBackdrop() {
+      if (!backdropContext || document.hidden || expanded?.card === card || video.readyState < 2) return;
+      if (!video.videoWidth || !video.videoHeight || !feed.clientHeight) return;
+      const tileRatio = feed.clientWidth / feed.clientHeight;
+      const videoRatio = video.videoWidth / video.videoHeight;
+      backdrop.hidden = Math.abs(tileRatio - videoRatio) < 0.03;
+      if (!backdrop.hidden) backdropContext.drawImage(video, 0, 0, backdrop.width, backdrop.height);
+    }
 
     function show(state, message) {
       card.dataset.state = state;
@@ -242,6 +254,7 @@ export function createLiveGrid(container, report) {
         let lastFrames = null;
         let catchUpAt = null;
         function revealLivePicture() {
+          updateBackdrop();
           feed.classList.add('has-video');
           show('playing', profileName + ' · ' + video.videoWidth + ' × ' + video.videoHeight);
         }
@@ -294,6 +307,7 @@ export function createLiveGrid(container, report) {
             revealLivePicture();
           }
           if (video.seeking || progressed) {
+            if (!video.seeking) updateBackdrop();
             lastProgress = now;
             return;
           }

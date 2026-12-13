@@ -34,11 +34,41 @@ export class NvrClient{
 
 export class RelayNvrClient{
  constructor(base,user,password,fetcher=fetch){this.base=base;this.user=user;this.password=password;this.fetcher=fetcher;this.token='';this.rtmpPort=1935;this.closed=false;this.controllers=new Set();this.isRelay=true;}
- async call(path,body){if(this.closed)throw new NvrError('cancelled','Connection closed.');const c=new AbortController();this.controllers.add(c);const timer=setTimeout(()=>c.abort(),20000);try{const r=await this.fetcher(path,{method:'POST',credentials:'same-origin',cache:'no-store',redirect:'error',headers:{'Content-Type':'application/json',...(this.token?{'X-NVR-Session':this.token}:{})},body:JSON.stringify(body),signal:c.signal});let data;try{data=await r.json()}catch{throw new NvrError('relay','The site returned a non-JSON response. Refresh and sign in with ChatGPT again.')}if(!r.ok)throw new NvrError(data.kind||'relay',data.error||'Relay request failed.');return data}catch(e){if(e instanceof NvrError)throw e;throw new NvrError('relay',e.name==='AbortError'?'The relay request timed out.':'Could not contact the hosted relay. Check your internet connection.')}finally{clearTimeout(timer);this.controllers.delete(c)}}
+ async call(path, body){
+  if(this.closed)throw new NvrError('cancelled','Connection closed.');
+  const controller=new AbortController();
+  this.controllers.add(controller);
+  const timer=setTimeout(()=>controller.abort(),30000);
+  try{
+   const response=await this.fetcher(path,{
+    method:'POST',mode:'same-origin',credentials:'same-origin',cache:'no-store',
+    // A same-origin POST needs its Origin so the relay can validate it.
+    referrerPolicy:'same-origin',redirect:'manual',
+    headers:{'Content-Type':'application/json',...(this.token?{'X-NVR-Session':this.token}:{})},
+    body:JSON.stringify(body),signal:controller.signal
+   });
+   if(response.type==='opaqueredirect'||(response.status>=300&&response.status<400)){
+    throw new NvrError('site-redirect','The site redirected the login request. Reopen the AmberSight site in Safari and sign in with ChatGPT.');
+   }
+   let data;
+   try{data=await response.json()}
+   catch{throw new NvrError('site-response','The hosted site returned HTTP '+response.status+' without a relay response. Reopen AmberSight in Safari and sign in again.')}
+   if(!response.ok)throw new NvrError(data.kind||'relay',data.error||'Relay request failed (HTTP '+response.status+').');
+   return data;
+  }catch(error){
+   if(error instanceof NvrError)throw error;
+   if(this.closed)throw new NvrError('cancelled','Connection closed.');
+   if(controller.signal.aborted)throw new NvrError('relay-timeout','The relay request timed out.');
+   throw new NvrError('site-fetch','The browser could not complete the request to the hosted site. Try reopening AmberSight in a Safari tab.');
+  }finally{
+   clearTimeout(timer);
+   this.controllers.delete(controller);
+  }
+ }
  async login(){try{const d=await this.call('/api/relay/login',{username:this.user,password:this.password});if(!d.authenticated||!d.session)throw new NvrError('format','The relay returned no authenticated NVR session.');this.token=d.session;this.expiresAt=d.expiresAt;return d}finally{this.user='';this.password=''}}
  async request(cmd,param={}){if(!this.token)throw new NvrError('auth','Connect to the NVR first.');return(await this.call('/api/relay/command',{cmd,param})).value}
  async snapshot(channel,stream='main'){if(!this.token||this.closed)throw new NvrError('auth','Connect to the NVR first.');const c=new AbortController();this.controllers.add(c);const t=setTimeout(()=>c.abort(),15000);try{const r=await this.fetcher('/api/relay/snapshot?'+new URLSearchParams({channel,stream}),{credentials:'same-origin',cache:'no-store',headers:{'X-NVR-Session':this.token},signal:c.signal});if(!r.ok){let data={};try{data=await r.json()}catch{}throw new NvrError('snapshot',data.error||'The snapshot request failed.')}return await r.blob()}finally{clearTimeout(t);this.controllers.delete(c)}}
  flvURL(channel,stream,filename){if(!this.token||this.closed)throw new NvrError('auth','Connect to the NVR first.');return '/api/relay/stream?'+new URLSearchParams({channel,stream,rtmpPort:this.rtmpPort,...(filename?{recording:filename}:{})})}
  mediaHeaders(){return{'X-NVR-Session':this.token}}
- close(){const token=this.token;this.closed=true;this.controllers.forEach(c=>c.abort());this.controllers.clear();this.token='';this.user='';this.password='';if(token)this.fetcher('/api/relay/logout',{method:'POST',credentials:'same-origin',headers:{'X-NVR-Session':token},keepalive:true}).catch(()=>{})}
+ close(){const token=this.token;this.closed=true;this.controllers.forEach(c=>c.abort());this.controllers.clear();this.token='';this.user='';this.password='';if(token)this.fetcher('/api/relay/logout',{method:'POST',mode:'same-origin',credentials:'same-origin',referrerPolicy:'same-origin',redirect:'manual',headers:{'X-NVR-Session':token},keepalive:true}).catch(()=>{})}
 }

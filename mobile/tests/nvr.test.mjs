@@ -7,3 +7,16 @@ test('HTML login pages and missing token are not successful authentications',asy
 test('FLV keeps main/sub explicit and encodes reserved password characters',()=>{const c=new NvrClient('https://nvr.example','admin','p&ass?#');c.token='session';const u=new URL(c.flvURL(2,'main'));assert.equal(u.searchParams.get('stream'),'channel2_main.bcs');assert.equal(u.searchParams.get('password'),'p&ass?#');assert.equal(new URL(c.flvURL(1,'sub')).searchParams.get('stream'),'channel1_sub.bcs');});
 
 test('relay client keeps credentials out of video URLs and clears raw password after login',async()=>{const{RelayNvrClient}=await import('../public/nvr.js');const calls=[];const c=new RelayNvrClient('http://nvr.example:1002','admin','secret-pass',async(url,options)=>{calls.push({url,options});return new Response(JSON.stringify({session:'encrypted-token',authenticated:true,expiresAt:Date.now()+10000}))});await c.login();assert.equal(c.password,'');assert.equal(c.user,'');assert.ok(!c.flvURL(0,'main').includes('secret-pass'));assert.ok(!c.flvURL(0,'main').includes('encrypted-token'));assert.equal(c.mediaHeaders()['X-NVR-Session'],'encrypted-token');c.close();assert.equal(c.token,'');assert.equal(calls[0].url,'/api/relay/login');});
+
+test('relay POST preserves its same-origin context and never follows redirects with credentials', async () => {
+  const { RelayNvrClient } = await import('../public/nvr.js');
+  const client = new RelayNvrClient('', 'viewer', 'test-password', async (url, options) => {
+    assert.equal(url, '/api/relay/login');
+    assert.equal(options.mode, 'same-origin');
+    assert.equal(options.referrerPolicy, 'same-origin');
+    assert.equal(options.redirect, 'manual');
+    return { type: 'opaqueredirect', status: 0 };
+  });
+  await assert.rejects(client.login(), { kind: 'site-redirect' });
+  assert.equal(client.password, '');
+});

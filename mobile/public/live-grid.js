@@ -1,3 +1,5 @@
+import {NvrError} from './nvr.js';
+
 const STARTUP_TIMEOUT = 32000;
 const STALL_TIMEOUT = 6000;
 const AUTO_BALANCED_TIMEOUT = 10000;
@@ -25,6 +27,7 @@ async function describeRelayFailure(url, client, signal) {
   const type = response.headers.get('Content-Type') || '';
   if (!response.ok && type.startsWith('application/json')) {
     const data = await response.json();
+    if (data.kind === 'session') throw new NvrError('session', data.error);
     if (typeof data.error === 'string') return data.error;
   } else {
     await response.body?.cancel();
@@ -169,7 +172,7 @@ export function createLiveGrid(container, report) {
       }
     }
 
-    function start(profile = quality.value === 'auto' ? 'ext' : quality.value, recovery = 0) {
+    async function start(profile = quality.value === 'auto' ? 'ext' : quality.value, recovery = 0, renewed = false) {
       stop();
       retry.textContent = 'Retry';
       retry.onclick = () => start();
@@ -184,11 +187,34 @@ export function createLiveGrid(container, report) {
         show('error', 'This browser cannot play live HTTP-FLV in AmberSight.');
         return;
       }
+      try {
+        if (client.isRelay) await client.ensureSession();
+      } catch (error) {
+        if (attempt === run) show('error', error.message || 'Could not renew the NVR session.');
+        return;
+      }
+      if (attempt !== run) return;
+      const sessionToken = client.token;
+      async function recoverSession(failedRun) {
+        settleFeed(card);
+        show('reconnecting', 'Renewing the NVR session…');
+        try {
+          await client.ensureSession(sessionToken);
+          if (failedRun === run) void start(profile, recovery, true);
+        } catch (error) {
+          if (failedRun === run) show('error', error.message || 'Could not renew the NVR session.');
+        }
+      }
       let url;
       const fail = async (message, inspectRelay = false, statusCode) => {
         if (attempt !== run) return;
+        if (client.isRelay && !renewed && statusCode === 401) {
+          stop();
+          await recoverSession(run);
+          return;
+        }
         if (quality.value === 'auto' && profile === 'ext' && statusCode !== 401 && statusCode !== 403) {
-          start('sub', recovery);
+          void start('sub', recovery, renewed);
           return;
         }
         const retryNumber = playingSince !== null && Date.now() - playingSince >= STABLE_PLAYBACK ? 0 : recovery;
@@ -198,7 +224,7 @@ export function createLiveGrid(container, report) {
           settleFeed(card);
           show('reconnecting', message + ' Reconnecting ' + profileName + '…');
           timeout = setTimeout(() => {
-            if (failedRun === run) start(profile, retryNumber + 1);
+            if (failedRun === run) void start(profile, retryNumber + 1, renewed);
           }, RECOVERY_DELAYS[retryNumber]);
           return;
         }
@@ -210,8 +236,11 @@ export function createLiveGrid(container, report) {
         try {
           const details = await describeRelayFailure(url, client, controller.signal);
           if (run === failedRun) show('error', profileName + ' · ' + details);
-        } catch {
-          if (run === failedRun) show('error', profileName + ' · The browser could not read the hosted live video response.');
+        } catch (error) {
+          if (run !== failedRun) return;
+          if (error.kind === 'session' && !renewed) await recoverSession(failedRun);
+          else show('error', error.kind === 'session' ? 'The NVR rejected its renewed session. Try Reconnect from Connection.' :
+            profileName + ' · The browser could not read the hosted live video response.');
         } finally {
           clearTimeout(deadline);
           if (probe === controller) probe = undefined;

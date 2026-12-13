@@ -129,8 +129,6 @@ async function refreshChannels(){
  if(!active?.token||channelRefresh===active)return;
  channelRefresh=active;
  try{
-  if(active.isRelay&&active.expiresAt-Date.now()<60000&&!(await active.restore()))return;
-  if(client!==active)return;
   const next=await readChannels(active);
   if(client!==active)return;
   const changed=next.length!==channels.length||next.some((camera,index)=>camera.channel!==channels[index].channel||camera.name!==channels[index].name);

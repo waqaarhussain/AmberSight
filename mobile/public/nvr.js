@@ -77,6 +77,7 @@ export class RelayNvrClient{
   }
  }
  acceptSession(data){
+  if(this.closed)throw new NvrError('cancelled','Connection closed.');
   if(!data.authenticated||!data.session)throw new NvrError('format','The relay returned no authenticated NVR session.');
   this.token=data.session;
   this.expiresAt=data.expiresAt;
@@ -106,15 +107,34 @@ export class RelayNvrClient{
    throw error;
   }
  }
+ async ensureSession(rejectedToken){
+  if(this.closed)throw new NvrError('cancelled','Connection closed.');
+  if(this.renewal)return this.renewal;
+  const expiresSoon=Number.isFinite(this.expiresAt)&&this.expiresAt-Date.now()<60000;
+  if(this.token&&!expiresSoon&&(!rejectedToken||rejectedToken!==this.token))return;
+  this.renewal=this.restore().then(session=>{
+   if(this.closed)throw new NvrError('cancelled','Connection closed.');
+   if(!session)throw new NvrError('saved-login','Your saved NVR login expired. Sign in again from Connection.');
+  }).finally(()=>{this.renewal=null;});
+  return this.renewal;
+ }
  async forget(){
   const result=await this.call('/api/relay/logout',{});
   saveRemembered(null);
   return result;
  }
  async request(cmd,param={}){
-  const previous=this.token;
-  if(!previous)throw new NvrError('auth','Connect to the NVR first.');
-  const data=await this.call('/api/relay/command',{cmd,param});
+  await this.ensureSession();
+  let previous=this.token;
+  let data;
+  try{
+   data=await this.call('/api/relay/command',{cmd,param});
+  }catch(error){
+   if(error.kind!=='session')throw error;
+   await this.ensureSession(previous);
+   previous=this.token;
+   data=await this.call('/api/relay/command',{cmd,param});
+  }
   if(!this.closed&&this.token===previous&&data.authenticated&&data.session)this.acceptSession(data);
   return data.value;
  }

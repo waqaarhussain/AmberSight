@@ -40,3 +40,37 @@ test('default fetch uses the global receiver required by browsers', async () => 
     globalThis.fetch = original;
   }
 });
+
+test('four cameras share one expired-session renewal, including a simultaneous command', async () => {
+ const {RelayNvrClient}=await import('../public/nvr.js');
+ let completed=0;
+ const client=new RelayNvrClient('','', '',async(path,options)=>{
+  if(path==='/api/relay/restore'){
+   completed++;
+   return Response.json({authenticated:true,session:'fresh',expiresAt:Date.now()+360000});
+  }
+  assert.equal(options.headers['X-NVR-Session'],'fresh');
+  return Response.json({value:{status:[]}});
+ });
+ client.acceptSession({authenticated:true,session:'expired',expiresAt:Date.now()-1000});
+ await Promise.all([client.ensureSession(),client.ensureSession('expired'),client.ensureSession(),client.request('GetChannelstatus')]);
+ assert.equal(client.mediaHeaders()['X-NVR-Session'],'fresh');
+ await client.ensureSession('expired');
+ assert.equal(completed,1);
+ client.close();
+});
+
+test('a relay command rejected with an invalid session retries with the renewed token', async () => {
+ const {RelayNvrClient}=await import('../public/nvr.js');
+ const requests=[];
+ const client=new RelayNvrClient('','', '',async(path,options)=>{
+  requests.push([path,options.headers['X-NVR-Session']]);
+  if(path==='/api/relay/restore')return Response.json({authenticated:true,session:'fresh',expiresAt:Date.now()+360000});
+  if(options.headers['X-NVR-Session']==='rejected')return Response.json({kind:'session',error:'Expired'},{status:401});
+  return Response.json({value:{status:[]}});
+ });
+ client.acceptSession({authenticated:true,session:'rejected',expiresAt:Date.now()+360000});
+ assert.deepEqual(await client.request('GetChannelstatus'),{status:[]});
+ assert.deepEqual(requests.map(([,token])=>token),['rejected','rejected','fresh']);
+ client.close();
+});

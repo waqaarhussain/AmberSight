@@ -141,3 +141,16 @@ test('recording playback serves the original NVR file and forwards byte ranges',
  assert.equal(media.headers.get('Content-Range'),'bytes 0-1/4000');
  assert.equal(await media.text(),'mp');
 });
+
+test('remembered connection can restore after the browser cookie is missing',async()=>{
+ const nvr=async()=>apiResponse({Token:{name:'upstream-token'}});
+ const original=await relayFetch(req('/api/relay/login',{method:'POST',body:{username:'viewer',password:'test-password',remember:true}}),env,nvr);
+ const {rememberedConnection}=await original.json();
+ assert.equal(typeof rememberedConnection,'string');
+ assert.ok(!rememberedConnection.includes('test-password'));
+ const reopen=req('/api/relay/restore',{method:'POST',body:{rememberedConnection}});
+ const restored=await relayFetch(reopen,env,nvr);
+ assert.equal((await restored.json()).authenticated,true);
+ const blocked=await relayFetch(req('/api/relay/restore',{method:'POST',user:'another-owner',body:{rememberedConnection}}),env,()=>{throw Error('must not reach NVR')});
+ assert.equal((await blocked.json()).authenticated,false);
+});

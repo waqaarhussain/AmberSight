@@ -160,12 +160,15 @@ export async function handleApi(request,env,fetcher=fetch){const url=new URL(req
   if(typeof d.username!=='string'||!d.username.trim()||d.username.length>128||typeof d.password!=='string'||!d.password||d.password.length>512)throw new RelayError(400,'Enter your NVR username and password.');
   const {account,response}=await authenticate(request,env,d.username.trim(),d.password,fetcher);
   const cookie=d.remember===true?await seal({...account,exp:Date.now()+REMEMBER_SECONDS*1000},env,'remember'):null;
-  return json(response,200,cookie?rememberedCookie(cookie,REMEMBER_SECONDS):{});
+  return json(cookie?{...response,rememberedConnection:cookie}:response,200,cookie?rememberedCookie(cookie,REMEMBER_SECONDS):{});
  }
  if(path==='/api/relay/restore'&&request.method==='POST'){
-  const raw=rememberedValue(request);
-  if(!raw)return json({authenticated:false});
-  const saved=await unseal(raw,request,env,'remember');
+  const cookie=rememberedValue(request);
+  const {rememberedConnection}=await body(request);
+  const backup=typeof rememberedConnection==='string'?rememberedConnection:null;
+  if(!cookie&&!backup)return json({authenticated:false});
+  const saved=await unseal(cookie,request,env,'remember')||
+   await unseal(backup,request,env,'remember');
   if(typeof saved?.username!=='string'||typeof saved?.password!=='string'){
    return json({authenticated:false},200,rememberedCookie('',0));
   }

@@ -36,6 +36,15 @@ export function createLiveGrid(container, report) {
   let cameras = [];
   let expanded;
 
+  let pendingFeeds = null;
+
+  function settleFeed(card) {
+    if (!pendingFeeds?.delete(card) || pendingFeeds.size) return;
+    pendingFeeds = null;
+    container.classList.remove('awaiting-feeds');
+    cameras.forEach(camera => camera.updateAudioControl());
+  }
+
   function closeFullscreen() {
     if (!expanded) return;
     if (document.fullscreenElement === expanded.card) {
@@ -114,10 +123,12 @@ export function createLiveGrid(container, report) {
 
     function show(state, message) {
       card.dataset.state = state;
-      placeholder.textContent = state === 'error' ? 'Video unavailable' : message;
+      placeholder.textContent = state === 'error' ? 'Video unavailable' :
+        state === 'playing' && pendingFeeds ? 'Ready. Waiting for other cameras…' : message;
       status.textContent = message;
       retry.hidden = state !== 'error';
-      audio.disabled = !hasVideo;
+      if (state === 'playing' || state === 'error') settleFeed(card);
+      audio.disabled = !hasVideo || pendingFeeds !== null;
       report(cameras, cam, state, message);
     }
 
@@ -213,7 +224,8 @@ export function createLiveGrid(container, report) {
           timeout = undefined;
           retry.hidden = false;
           retry.textContent = 'Play';
-          status.textContent = 'Tap Play to start this camera.';
+          placeholder.textContent = status.textContent = 'Tap Play to start this camera.';
+          settleFeed(card);
           retry.onclick = () => {
             retry.hidden = true;
             retry.textContent = 'Retry';
@@ -227,7 +239,11 @@ export function createLiveGrid(container, report) {
       }
     }
 
-    const camera = {card, expand, video, start, stop};
+    const camera = {
+      card, expand, video, start, stop,
+      updateAudioControl() { audio.disabled = !hasVideo; },
+      mute() { video.muted = true; audio.textContent = 'Unmute'; },
+    };
     expand.onclick = () => fullscreen(camera);
     quality.onchange = () => start();
     audio.onclick = () => {
@@ -252,9 +268,16 @@ export function createLiveGrid(container, report) {
       cameras = channels.map(cam => setup(cam, client));
     },
     resume() {
-      cameras.forEach(camera => camera.start());
+      pendingFeeds = cameras.length ? new Set(cameras.map(camera => camera.card)) : null;
+      container.classList.toggle('awaiting-feeds', pendingFeeds !== null);
+      cameras.forEach(camera => {
+        camera.mute();
+        camera.start();
+      });
     },
     pause() {
+      pendingFeeds = null;
+      container.classList.remove('awaiting-feeds');
       closeFullscreen();
       cameras.forEach(camera => camera.stop());
     },

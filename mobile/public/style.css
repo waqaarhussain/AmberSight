@@ -134,3 +134,7 @@ body:has(#recordings.show-recording:not([hidden])) footer { display: none; }
 #hour-seek::-moz-range-track { background: transparent; height: 30px; }
 #hour-seek::-webkit-slider-thumb { -webkit-appearance: none; width: 20px; height: 30px; border-radius: 5px; background: var(--amber); }
 #hour-seek::-moz-range-thumb { width: 20px; height: 30px; border: 0; border-radius: 5px; background: var(--amber); }
+
+/* Reveal the ready feeds together on the first frame of the monitor wall. */
+.camera-list.awaiting-feeds .camera-feed video { visibility: hidden; }
+.camera-list.awaiting-feeds .camera-feed.has-video .feed-placeholder { display: grid; }

@@ -122,3 +122,15 @@ body:has(#recordings.show-recording:not([hidden])) footer { display: none; }
     height: calc(100dvh - 54px - 58px - env(safe-area-inset-bottom));
   }
 }
+
+#recordings.show-recording #player-panel { grid-template-rows: auto minmax(0, 1fr) auto auto auto; }
+.hour-clock { display: flex; align-items: center; justify-content: space-between; color: var(--muted); font-size: 12px; }
+.hour-clock output { color: var(--text); font-weight: 650; }
+.hour-track { position: relative; height: 42px; border-radius: 6px; }
+#hour-coverage { position: absolute; inset: 12px 10px; overflow: hidden; border-radius: 5px; background: #303943; pointer-events: none; }
+#hour-coverage span { position: absolute; top: 0; bottom: 0; background: #916332; }
+#hour-seek { position: relative; display: block; width: 100%; height: 42px; margin: 0; padding: 0; border: 0; background: transparent; appearance: none; -webkit-appearance: none; cursor: pointer; touch-action: pan-y; }
+#hour-seek::-webkit-slider-runnable-track { background: transparent; height: 30px; }
+#hour-seek::-moz-range-track { background: transparent; height: 30px; }
+#hour-seek::-webkit-slider-thumb { -webkit-appearance: none; width: 20px; height: 30px; border-radius: 5px; background: var(--amber); }
+#hour-seek::-moz-range-thumb { width: 20px; height: 30px; border: 0; border-radius: 5px; background: var(--amber); }

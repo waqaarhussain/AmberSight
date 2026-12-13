@@ -37,57 +37,62 @@ header.app-header{backdrop-filter:none}
   .camera-status { font-size: 12px; }
 }
 
-/* Fit the monitor wall within the current browser viewport. */
+/* Live video fills the viewport below the navigation. */
 body.show-live-grid footer { display: none; }
 body.show-live-grid .content:has(#cameras.has-cameras) {
   height: calc(100dvh - 58px);
   min-height: 0;
   max-width: none;
-  padding: 10px clamp(8px, 2vw, 24px) 12px;
+  padding: 0;
 }
-#cameras.has-cameras {
-  height: 100%;
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-  gap: 8px;
-}
-#cameras.has-cameras .heading { display: flex; align-items: baseline; gap: 12px; margin: 0; }
-#cameras.has-cameras .heading .eyebrow { display: none; }
-#cameras.has-cameras .heading h1, #cameras.has-cameras .heading p { margin: 0; }
-#cameras.has-cameras .heading p { font-size: 11px; line-height: 1.25; }
+#cameras.has-cameras { height: 100%; }
+#cameras.has-cameras .heading { display: none; }
 #cameras.has-cameras .camera-list {
+  height: 100%;
   grid-template-rows: repeat(var(--camera-rows, 2), minmax(0, 1fr));
   margin: 0;
-  min-height: 0;
-  gap: 8px;
+  gap: 2px;
 }
+#cameras.has-cameras .camera:only-child { grid-column: 1 / -1; }
 .camera:not(:fullscreen, .camera-expanded) {
+  position: relative;
+  border: 0;
+  border-radius: 0;
   min-height: 0;
-  display: flex;
-  flex-direction: column;
 }
-.camera:not(:fullscreen, .camera-expanded) .camera-feed {
-  flex: 1;
-  min-height: 0;
-  aspect-ratio: auto;
+.camera:not(:fullscreen, .camera-expanded) .camera-feed { height: 100%; aspect-ratio: auto; }
+.camera:not(:fullscreen, .camera-expanded) .camera-feed video { object-fit: cover; }
+.camera:not(:fullscreen, .camera-expanded) .camera-info {
+  position: absolute;
+  inset: auto 0 0;
+  padding: 16px 10px 8px;
+  background: linear-gradient(transparent, #000e);
 }
-.camera:not(:fullscreen, .camera-expanded) .camera-info { padding: 5px 8px; }
-.camera:not(:fullscreen, .camera-expanded) .camera-title { margin-bottom: 3px; }
+.camera:not(:fullscreen, .camera-expanded) .camera-title { margin-bottom: 4px; }
 .camera:not(:fullscreen, .camera-expanded) .camera-title h3 { font-size: 13px; }
 .camera:not(:fullscreen, .camera-expanded) .camera-status {
-  margin-top: 3px;
+  margin-top: 4px;
   font-size: 11px;
   line-height: 1.35;
 }
 .camera:not(:fullscreen, .camera-expanded) .camera-title button,
 .camera:not(:fullscreen, .camera-expanded) .camera-actions button,
-.camera:not(:fullscreen, .camera-expanded) .camera-actions select { min-height: 30px; padding: 4px 6px; }
+.camera:not(:fullscreen, .camera-expanded) .camera-actions select {
+  min-height: 32px;
+  padding: 4px 8px;
+  border-color: #ffffff50;
+  background: #14181edb;
+}
+.camera:fullscreen .camera-feed video, .camera-expanded .camera-feed video { object-fit: contain; }
 @media (max-width: 600px) {
   body.show-live-grid .content:has(#cameras.has-cameras) {
     height: calc(100dvh - 54px - 58px - env(safe-area-inset-bottom));
-    padding: 8px 8px 6px;
   }
-  #cameras.has-cameras .heading h1 { font-size: 21px; }
+  .camera:not(:fullscreen, .camera-expanded) .camera-info { padding: 14px 5px 6px; }
+  .camera:not(:fullscreen, .camera-expanded) .camera-title { gap: 4px; }
+  .camera:not(:fullscreen, .camera-expanded) .camera-title button,
+  .camera:not(:fullscreen, .camera-expanded) .camera-actions button,
+  .camera:not(:fullscreen, .camera-expanded) .camera-actions select { min-height: 38px; }
 }
 
 /* An open recording occupies the viewport; the search stays available on return. */

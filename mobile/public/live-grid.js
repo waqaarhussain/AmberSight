@@ -8,9 +8,6 @@ const RECOVERY_DELAYS = [1000, 3000];
 const REACHABLE_RETRY_DELAY = 10000;
 const STABLE_PLAYBACK = 30000;
 const LIVE_CHECK_INTERVAL = 2000;
-const LIVE_SEEK_LAG = 8;
-const LIVE_SEEK_BUFFER = 2;
-const LIVE_SEEK_COOLDOWN = 10000;
 
 function mediaMessage(type, detail, features) {
   if (type === 'MediaError') {
@@ -278,15 +275,15 @@ export function createLiveGrid(container, report) {
           referrerPolicy: client.isRelay ? 'same-origin' : 'no-referrer',
         }, {
           enableWorker: true,
-          enableStashBuffer: false,
+          enableStashBuffer: true,
           lazyLoad: false,
           autoCleanupSourceBuffer: true,
           autoCleanupMaxBackwardDuration: 30,
           autoCleanupMinBackwardDuration: 10,
+          liveBufferLatencyChasing: true,
+          liveBufferLatencyMaxLatency: 3,
+          liveBufferLatencyMinRemain: 0.5,
           liveSync: true,
-          liveSyncMaxLatency: 2.5,
-          liveSyncTargetLatency: 1,
-          liveSyncPlaybackRate: 1.1,
           headers: client.mediaHeaders?.() || {},
         });
         player.on(engine.Events.ERROR, (type, detail, info) => {
@@ -307,7 +304,6 @@ export function createLiveGrid(container, report) {
         let lastCheck = lastProgress;
         let lastTime = 0;
         let lastFrames = null;
-        let lastLiveSeek = -Infinity;
         function revealLivePicture() {
           updateBackdrop();
           feed.classList.add('has-video');
@@ -345,21 +341,7 @@ export function createLiveGrid(container, report) {
             else updateBackdrop();
           } else if (now - lastProgress >= STALL_TIMEOUT) {
             void fail('The live picture stopped advancing.', true);
-            return;
           }
-
-          // mpegts handles smaller delays by adjusting playback speed. Seek only
-          // when substantially behind and keep the player and its connection open.
-          if (video.seeking || now - lastLiveSeek < LIVE_SEEK_COOLDOWN) return;
-          const buffered = video.buffered;
-          const range = (buffered?.length || 0) - 1;
-          if (range < 0) return;
-          const end = buffered.end(range);
-          const target = end - LIVE_SEEK_BUFFER;
-          if (end - time < LIVE_SEEK_LAG || target < buffered.start(range)) return;
-          lastLiveSeek = now;
-          video.currentTime = target;
-          lastTime = target;
         }, LIVE_CHECK_INTERVAL);
         video.onwaiting = () => {
           if (!hasVideo || document.hidden || video.seeking || video.readyState >= 3 ||

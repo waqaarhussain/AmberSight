@@ -1,7 +1,7 @@
 import {NvrError} from './nvr.js';
 
 const STARTUP_TIMEOUT = 32000;
-const STALL_TIMEOUT = 6000;
+const STALL_TIMEOUT = 15000;
 const AUTO_BALANCED_TIMEOUT = 10000;
 const RECOVERY_DELAYS = [1000, 3000];
 const REACHABLE_RETRY_DELAY = 10000;
@@ -162,7 +162,7 @@ export function createLiveGrid(container, report) {
       timeout = liveCheck = undefined;
       probe?.abort();
       probe = undefined;
-      video.onplaying = video.onwaiting = video.onstalled = video.onerror = null;
+      video.onplaying = video.onwaiting = video.onerror = null;
       hasVideo = false;
       statistics = null;
       feed.classList.remove('has-video');
@@ -272,10 +272,10 @@ export function createLiveGrid(container, report) {
           autoCleanupSourceBuffer: true,
           autoCleanupMaxBackwardDuration: 30,
           autoCleanupMinBackwardDuration: 10,
-          liveBufferLatencyChasing: true,
-          liveBufferLatencyChasingOnPaused: true,
-          liveBufferLatencyMaxLatency: 3,
-          liveBufferLatencyMinRemain: 1,
+          liveSync: true,
+          liveSyncMaxLatency: 2.5,
+          liveSyncTargetLatency: 1,
+          liveSyncPlaybackRate: 1.1,
           headers: client.mediaHeaders?.() || {},
         });
         player.on(engine.Events.ERROR, (type, detail, info) => {
@@ -287,7 +287,10 @@ export function createLiveGrid(container, report) {
           });
         }
         if (engine.Events.LOADING_COMPLETE) {
-          player.on(engine.Events.LOADING_COMPLETE, () => void fail('The live feed ended.', true));
+          player.on(engine.Events.LOADING_COMPLETE, () => {
+            // A completed download can still have frames available for playback.
+            if (!hasVideo) void fail('The live feed ended before playback started.', true);
+          });
         }
         let lastProgress = Date.now();
         let lastTime = 0;
@@ -311,8 +314,8 @@ export function createLiveGrid(container, report) {
           const now = Date.now();
           const time = video.currentTime;
           const frames = video.getVideoPlaybackQuality?.().totalVideoFrames ?? null;
-          const progressed = frames !== null && lastFrames !== null && frames > 0
-            ? frames !== lastFrames : time !== lastTime;
+          const progressed = Math.abs(time - lastTime) > 0.05 ||
+            (frames !== null && lastFrames !== null && frames > lastFrames);
           lastFrames = frames;
           lastTime = time;
           if (document.hidden) {
@@ -347,16 +350,19 @@ export function createLiveGrid(container, report) {
             revealLivePicture();
           }
           if (video.seeking || progressed) {
-            if (!video.seeking) updateBackdrop();
+            if (!video.seeking) {
+              if (card.dataset.state === 'buffering' && progressed) revealLivePicture();
+              else updateBackdrop();
+            }
             lastProgress = now;
             return;
           }
           if (now - lastProgress >= STALL_TIMEOUT) void fail('The live picture stopped advancing.', true);
         }, LIVE_CHECK_INTERVAL);
-        video.onwaiting = video.onstalled = () => {
-          if (!hasVideo || timeout || document.hidden) return;
+        video.onwaiting = () => {
+          if (!hasVideo || document.hidden || video.seeking || video.readyState >= 3 ||
+            catchUpAt !== null || card.dataset.state === 'buffering') return;
           show('buffering', 'Buffering ' + profileName + '…');
-          timeout = setTimeout(() => void fail('Video stopped arriving.', true), STALL_TIMEOUT);
         };
         video.onerror = () => {
           if (video.error?.code === 3) void fail('The browser received video but could not decode it.');

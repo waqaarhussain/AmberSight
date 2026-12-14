@@ -8,8 +8,9 @@ const RECOVERY_DELAYS = [1000, 3000];
 const REACHABLE_RETRY_DELAY = 10000;
 const STABLE_PLAYBACK = 30000;
 const LIVE_CHECK_INTERVAL = 2000;
-const MAX_BUFFER_LAG = 4;
-const CATCH_UP_TIMEOUT = 4000;
+const LIVE_SEEK_LAG = 8;
+const LIVE_SEEK_BUFFER = 2;
+const LIVE_SEEK_COOLDOWN = 10000;
 
 function mediaMessage(type, detail, features) {
   if (type === 'MediaError') {
@@ -303,9 +304,10 @@ export function createLiveGrid(container, report) {
           });
         }
         let lastProgress = Date.now();
+        let lastCheck = lastProgress;
         let lastTime = 0;
         let lastFrames = null;
-        let catchUpAt = null;
+        let lastLiveSeek = -Infinity;
         function revealLivePicture() {
           updateBackdrop();
           feed.classList.add('has-video');
@@ -322,61 +324,46 @@ export function createLiveGrid(container, report) {
           clearTimeout(timeout);
           timeout = undefined;
           hasVideo = true;
-          if (catchUpAt === null) revealLivePicture();
+          revealLivePicture();
         };
         liveCheck = setInterval(() => {
           if (!hasVideo || attempt !== run) return;
           const now = Date.now();
           const time = video.currentTime;
           const frames = video.getVideoPlaybackQuality?.().totalVideoFrames ?? null;
-          const progressed = Math.abs(time - lastTime) > 0.05 ||
-            (frames !== null && lastFrames !== null && frames > lastFrames);
+          const progressed = !video.seeking && (Math.abs(time - lastTime) > 0.05 ||
+            (frames !== null && lastFrames !== null && frames > lastFrames));
           lastFrames = frames;
           lastTime = time;
-          if (document.hidden) {
+          // A suspended tab can miss several checks without losing its stream.
+          if (document.hidden || now - lastCheck >= STALL_TIMEOUT) lastProgress = now;
+          lastCheck = now;
+          if (document.hidden) return;
+          if (progressed) {
             lastProgress = now;
-            if (catchUpAt !== null) catchUpAt = now;
+            if (card.dataset.state === 'buffering') revealLivePicture();
+            else updateBackdrop();
+          } else if (now - lastProgress >= STALL_TIMEOUT) {
+            void fail('The live picture stopped advancing.', true);
             return;
           }
+
+          // mpegts handles smaller delays by adjusting playback speed. Seek only
+          // when substantially behind and keep the player and its connection open.
+          if (video.seeking || now - lastLiveSeek < LIVE_SEEK_COOLDOWN) return;
           const buffered = video.buffered;
           const range = (buffered?.length || 0) - 1;
-          const end = range >= 0 ? buffered.end(range) : time;
-          if (end - time > MAX_BUFFER_LAG) {
-            if (catchUpAt === null) {
-              catchUpAt = now;
-              feed.classList.remove('has-video');
-              show('buffering', 'Catching up to live…');
-              if (!video.seeking) {
-                const target = Math.max(buffered.start(range),end - 1);
-                video.currentTime = target;
-                lastTime = target;
-              }
-            } else if (now - catchUpAt >= CATCH_UP_TIMEOUT) {
-              void fail('Video could not catch up to live.', true);
-            }
-            return;
-          }
-          if (catchUpAt !== null) {
-            if (video.seeking || !progressed) {
-              if (now - catchUpAt >= CATCH_UP_TIMEOUT) void fail('The live picture did not resume after skipping ahead.', true);
-              return;
-            }
-            catchUpAt = null;
-            revealLivePicture();
-          }
-          if (video.seeking || progressed) {
-            if (!video.seeking) {
-              if (card.dataset.state === 'buffering' && progressed) revealLivePicture();
-              else updateBackdrop();
-            }
-            lastProgress = now;
-            return;
-          }
-          if (now - lastProgress >= STALL_TIMEOUT) void fail('The live picture stopped advancing.', true);
+          if (range < 0) return;
+          const end = buffered.end(range);
+          const target = end - LIVE_SEEK_BUFFER;
+          if (end - time < LIVE_SEEK_LAG || target < buffered.start(range)) return;
+          lastLiveSeek = now;
+          video.currentTime = target;
+          lastTime = target;
         }, LIVE_CHECK_INTERVAL);
         video.onwaiting = () => {
           if (!hasVideo || document.hidden || video.seeking || video.readyState >= 3 ||
-            catchUpAt !== null || card.dataset.state === 'buffering') return;
+            card.dataset.state === 'buffering') return;
           show('buffering', 'Buffering ' + profileName + '…');
         };
         video.onerror = () => {

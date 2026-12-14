@@ -3,6 +3,7 @@ import {NvrError} from './nvr.js';
 const STARTUP_TIMEOUT = 32000;
 const STALL_TIMEOUT = 15000;
 const AUTO_BALANCED_TIMEOUT = 10000;
+const START_SPACING = 350;
 const RECOVERY_DELAYS = [1000, 3000];
 const REACHABLE_RETRY_DELAY = 10000;
 const STABLE_PLAYBACK = 30000;
@@ -173,7 +174,16 @@ export function createLiveGrid(container, report) {
       }
     }
 
-    async function start(profile = quality.value === 'auto' ? 'ext' : quality.value, recovery = 0, renewed = false) {
+    const profileKey = 'ambersight.auto-quality.' + client.base + '.' + cam.channel;
+    function initialProfile() {
+      if (quality.value !== 'auto') return quality.value;
+      try {
+        if (globalThis.localStorage.getItem(profileKey) === 'sub') return 'sub';
+      } catch {}
+      return 'ext';
+    }
+
+    async function start(profile = initialProfile(), recovery = 0, renewed = false) {
       stop();
       retry.textContent = 'Retry';
       retry.onclick = () => start();
@@ -303,7 +313,12 @@ export function createLiveGrid(container, report) {
         }
         video.onplaying = () => {
           lastProgress = Date.now();
-          if (!hasVideo) playingSince = lastProgress;
+          if (!hasVideo) {
+            playingSince = lastProgress;
+            if (quality.value === 'auto') {
+              try { globalThis.localStorage.setItem(profileKey, profile); } catch {}
+            }
+          }
           clearTimeout(timeout);
           timeout = undefined;
           hasVideo = true;
@@ -392,7 +407,16 @@ export function createLiveGrid(container, report) {
     }
 
     const camera = {
-      card, expand, video, start, stop,
+      card, expand, video, stop,
+      startAfter(delay) {
+        if (delay === 0) {
+          void start();
+          return;
+        }
+        stop();
+        show('connecting', 'Opening camera…');
+        timeout = setTimeout(() => void start(), delay);
+      },
       bufferStatus() {
         const ranges = video.buffered;
         const seconds = ranges?.length ? Math.max(0, ranges.end(ranges.length - 1) - video.currentTime) : null;
@@ -430,9 +454,9 @@ export function createLiveGrid(container, report) {
     resume() {
       pendingFeeds = cameras.length ? new Set(cameras.map(camera => camera.card)) : null;
       container.classList.toggle('awaiting-feeds', pendingFeeds !== null);
-      cameras.forEach(camera => {
+      cameras.forEach((camera, index) => {
         camera.mute();
-        camera.start();
+        camera.startAfter(index * START_SPACING);
       });
     },
     bufferStatus() { return cameras.map(camera => camera.bufferStatus()); },

@@ -8,6 +8,7 @@ const RECOVERY_DELAYS = [1000, 3000];
 const REACHABLE_RETRY_DELAY = 10000;
 const STABLE_PLAYBACK = 30000;
 const LIVE_CHECK_INTERVAL = 2000;
+const MAX_FEED_DRIFT = 20;
 
 function mediaMessage(type, detail, features) {
   if (type === 'MediaError') {
@@ -72,6 +73,9 @@ export function createLiveGrid(container, report) {
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape' && expanded) closeFullscreen();
   });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) cameras.forEach(camera => camera.checkFreshness());
+  });
 
   function fullscreen(camera) {
     if (expanded === camera) {
@@ -129,6 +133,7 @@ export function createLiveGrid(container, report) {
     let player;
     let timeout;
     let liveCheck;
+    let checkFreshness;
     let probe;
     let run = 0;
     let hasVideo = false;
@@ -159,6 +164,7 @@ export function createLiveGrid(container, report) {
       clearTimeout(timeout);
       clearInterval(liveCheck);
       timeout = liveCheck = undefined;
+      checkFreshness = undefined;
       probe?.abort();
       probe = undefined;
       video.onplaying = video.onwaiting = video.onerror = null;
@@ -181,7 +187,7 @@ export function createLiveGrid(container, report) {
       return 'ext';
     }
 
-    async function start(profile = initialProfile(), recovery = 0, renewed = false) {
+    async function start(profile = initialProfile(), recovery = 0, renewed = false, reason = '') {
       stop();
       retry.textContent = 'Retry';
       retry.onclick = () => start();
@@ -191,7 +197,8 @@ export function createLiveGrid(container, report) {
       const wait = quality.value === 'auto' && profile === 'ext' ? AUTO_BALANCED_TIMEOUT : STARTUP_TIMEOUT;
       const engine = globalThis.mpegts;
       const features = engine?.getFeatureList();
-      show(recovery ? 'reconnecting' : 'connecting', (recovery ? 'Reconnecting ' : 'Opening ') + profileName + '…');
+      const message = (recovery ? 'Reconnecting ' : 'Opening ') + profileName + '…';
+      show(recovery ? 'reconnecting' : 'connecting', reason ? reason + ' ' + message : message);
       if (!features?.mseLivePlayback) {
         show('error', 'This browser cannot play live HTTP-FLV in AmberSight.');
         return;
@@ -304,6 +311,21 @@ export function createLiveGrid(container, report) {
         let lastCheck = lastProgress;
         let lastTime = 0;
         let lastFrames = null;
+        let bestFeedOffset;
+        checkFreshness = (now = Date.now()) => {
+          if (!hasVideo || document.hidden || attempt !== run) return false;
+          const buffered = video.buffered;
+          const edge = buffered.length ? buffered.end(buffered.length - 1) : video.currentTime;
+          const offset = now / 1000 - edge;
+          bestFeedOffset = Math.min(bestFeedOffset ?? offset, offset);
+          const drift = offset - bestFeedOffset;
+          if (drift < MAX_FEED_DRIFT) return false;
+
+          // Seeking inside this buffer cannot recover time missing at its newest edge.
+          settleFeed(card);
+          void start(profile, 1, renewed, 'Feed fell ' + Math.round(drift) + 's behind.');
+          return true;
+        };
         function revealLivePicture() {
           updateBackdrop();
           feed.classList.add('has-video');
@@ -320,7 +342,7 @@ export function createLiveGrid(container, report) {
           clearTimeout(timeout);
           timeout = undefined;
           hasVideo = true;
-          revealLivePicture();
+          if (!checkFreshness(lastProgress)) revealLivePicture();
         };
         liveCheck = setInterval(() => {
           if (!hasVideo || attempt !== run) return;
@@ -334,7 +356,7 @@ export function createLiveGrid(container, report) {
           // A suspended tab can miss several checks without losing its stream.
           if (document.hidden || now - lastCheck >= STALL_TIMEOUT) lastProgress = now;
           lastCheck = now;
-          if (document.hidden) return;
+          if (document.hidden || checkFreshness(now)) return;
           if (progressed) {
             lastProgress = now;
             if (card.dataset.state === 'buffering') revealLivePicture();
@@ -377,6 +399,7 @@ export function createLiveGrid(container, report) {
 
     const camera = {
       card, expand, video, stop,
+      checkFreshness() { checkFreshness?.(); },
       startAfter(delay) {
         if (delay === 0) {
           void start();

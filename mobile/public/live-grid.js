@@ -9,6 +9,7 @@ const REACHABLE_RETRY_DELAY = 10000;
 const STABLE_PLAYBACK = 30000;
 const LIVE_CHECK_INTERVAL = 2000;
 const MAX_FEED_DRIFT = 20;
+const BACKGROUND_GRACE = 10000;
 
 function mediaMessage(type, detail, features) {
   if (type === 'MediaError') {
@@ -46,12 +47,46 @@ export function createLiveGrid(container, report) {
   let expanded;
 
   let pendingFeeds = null;
+  let active = false;
+  let hiddenAt = null;
+  let suspended = false;
+  let backgroundTimer;
 
   function settleFeed(card) {
     if (!pendingFeeds?.delete(card) || pendingFeeds.size) return;
     pendingFeeds = null;
     container.classList.remove('awaiting-feeds');
     cameras.forEach(camera => camera.updateAudioControl());
+  }
+
+  function clearFeedQueue() {
+    pendingFeeds = null;
+    container.classList.remove('awaiting-feeds');
+  }
+
+  function openFeeds(waitForAll) {
+    suspended = false;
+    pendingFeeds = waitForAll && cameras.length ? new Set(cameras.map(camera => camera.card)) : null;
+    container.classList.toggle('awaiting-feeds', pendingFeeds !== null);
+    cameras.forEach((camera, index) => camera.startAfter(index * START_SPACING));
+  }
+
+  function suspendFeeds() {
+    clearTimeout(backgroundTimer);
+    if (!active || suspended) return;
+    suspended = true;
+    clearFeedQueue();
+    cameras.forEach(camera => camera.suspend());
+  }
+
+  function foreground() {
+    if (!active || document.hidden) return;
+    clearTimeout(backgroundTimer);
+    // If the browser froze our timer, discard the old connections here instead.
+    if (hiddenAt !== null && Date.now() - hiddenAt >= BACKGROUND_GRACE) suspendFeeds();
+    hiddenAt = null;
+    if (suspended) openFeeds(false);
+    else cameras.forEach(camera => camera.checkFreshness());
   }
 
   function closeFullscreen() {
@@ -74,8 +109,15 @@ export function createLiveGrid(container, report) {
     if (event.key === 'Escape' && expanded) closeFullscreen();
   });
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden) cameras.forEach(camera => camera.checkFreshness());
+    if (!active) return;
+    if (document.hidden) {
+      clearTimeout(backgroundTimer);
+      hiddenAt = Date.now();
+      backgroundTimer = setTimeout(suspendFeeds, BACKGROUND_GRACE);
+    } else foreground();
   });
+  globalThis.addEventListener('pagehide', suspendFeeds);
+  globalThis.addEventListener('pageshow', foreground);
 
   function fullscreen(camera) {
     if (expanded === camera) {
@@ -400,6 +442,10 @@ export function createLiveGrid(container, report) {
     const camera = {
       card, expand, video, stop,
       checkFreshness() { checkFreshness?.(); },
+      suspend() {
+        stop();
+        show('waiting', 'Live view paused in the background.');
+      },
       startAfter(delay) {
         if (delay === 0) {
           void start();
@@ -444,17 +490,18 @@ export function createLiveGrid(container, report) {
       cameras = channels.map(cam => setup(cam, client));
     },
     resume() {
-      pendingFeeds = cameras.length ? new Set(cameras.map(camera => camera.card)) : null;
-      container.classList.toggle('awaiting-feeds', pendingFeeds !== null);
-      cameras.forEach((camera, index) => {
-        camera.mute();
-        camera.startAfter(index * START_SPACING);
-      });
+      active = true;
+      cameras.forEach(camera => camera.mute());
+      if (document.hidden) suspendFeeds();
+      else openFeeds(true);
     },
     bufferStatus() { return cameras.map(camera => camera.bufferStatus()); },
     pause() {
-      pendingFeeds = null;
-      container.classList.remove('awaiting-feeds');
+      active = false;
+      hiddenAt = null;
+      suspended = false;
+      clearTimeout(backgroundTimer);
+      clearFeedQueue();
       closeFullscreen();
       cameras.forEach(camera => camera.stop());
     },

@@ -2,6 +2,7 @@ import {NvrError} from './nvr.js';
 
 const STARTUP_TIMEOUT = 32000;
 const STALL_TIMEOUT = 15000;
+const AUTO_CLEAR_TIMEOUT = 15000;
 const AUTO_BALANCED_TIMEOUT = 10000;
 const START_SPACING = 350;
 const RECOVERY_DELAYS = [1000, 3000];
@@ -180,6 +181,10 @@ export function createLiveGrid(container, report) {
     let run = 0;
     let hasVideo = false;
     let statistics = null;
+    let activeProfile;
+    // Only reuse a profile proven to play on this browser during this page session.
+    // Retry Clear on a reload or when the user explicitly selects Auto again.
+    let preferredAutoProfile;
 
     function updateBackdrop() {
       if (!backdropContext || document.hidden || expanded?.card === card || video.readyState < 2) return;
@@ -220,13 +225,8 @@ export function createLiveGrid(container, report) {
       }
     }
 
-    const profileKey = 'ambersight.auto-quality.' + client.base + '.' + cam.channel;
     function initialProfile() {
-      if (quality.value !== 'auto') return quality.value;
-      try {
-        if (globalThis.localStorage.getItem(profileKey) === 'sub') return 'sub';
-      } catch {}
-      return 'ext';
+      return quality.value === 'auto' ? (preferredAutoProfile || 'main') : quality.value;
     }
 
     async function start(profile = initialProfile(), recovery = 0, renewed = false, reason = '') {
@@ -236,7 +236,10 @@ export function createLiveGrid(container, report) {
       const attempt = run;
       let playingSince = null;
       const profileName = {main:'Clear', ext:'Balanced', sub:'Fluent'}[profile];
-      const wait = quality.value === 'auto' && profile === 'ext' ? AUTO_BALANCED_TIMEOUT : STARTUP_TIMEOUT;
+      activeProfile = profile;
+      const wait = quality.value !== 'auto' ? STARTUP_TIMEOUT :
+        profile === 'main' ? AUTO_CLEAR_TIMEOUT :
+        profile === 'ext' ? AUTO_BALANCED_TIMEOUT : STARTUP_TIMEOUT;
       const engine = globalThis.mpegts;
       const features = engine?.getFeatureList();
       const message = (recovery ? 'Reconnecting ' : 'Opening ') + profileName + '…';
@@ -271,8 +274,14 @@ export function createLiveGrid(container, report) {
           await recoverSession(run);
           return;
         }
-        if (quality.value === 'auto' && profile === 'ext' && statusCode !== 401 && statusCode !== 403) {
-          void start('sub', recovery, renewed);
+        // Try original video in quality order. An unsupported HEVC decoder does
+        // not rule out Clear for cameras that supply H.264. Never silently
+        // downgrade a manually selected stream, or disguise a sign-in failure.
+        const nextProfile = profile === 'main' ? 'ext' : profile === 'ext' ? 'sub' : null;
+        if (quality.value === 'auto' && nextProfile && statusCode !== 401 && statusCode !== 403 &&
+            (!hasVideo || !inspectRelay)) {
+          if (preferredAutoProfile === profile) preferredAutoProfile = undefined;
+          void start(nextProfile, 0, renewed, profileName + ' unavailable.');
           return;
         }
         const retryNumber = playingSince !== null && Date.now() - playingSince >= STABLE_PLAYBACK ? 0 : recovery;
@@ -377,9 +386,7 @@ export function createLiveGrid(container, report) {
           lastProgress = Date.now();
           if (!hasVideo) {
             playingSince = lastProgress;
-            if (quality.value === 'auto') {
-              try { globalThis.localStorage.setItem(profileKey, profile); } catch {}
-            }
+            if (quality.value === 'auto') preferredAutoProfile = profile;
           }
           clearTimeout(timeout);
           timeout = undefined;
@@ -459,6 +466,8 @@ export function createLiveGrid(container, report) {
         const ranges = video.buffered;
         const seconds = ranges?.length ? Math.max(0, ranges.end(ranges.length - 1) - video.currentTime) : null;
         return 'Channel ' + (cam.channel + 1) + ' · ' + (card.dataset.state || 'waiting') +
+          (activeProfile?' · '+({main:'Clear',ext:'Balanced',sub:'Fluent'}[activeProfile]):'') +
+          (hasVideo && video.videoWidth && video.videoHeight ? ' · '+video.videoWidth+' × '+video.videoHeight : '') +
           (seconds===null?'':' · '+seconds.toFixed(1)+'s buffered ahead') +
           (Number.isFinite(statistics?.speed)?' · '+Math.round(statistics.speed)+' KB/s input':'') +
           (Number.isFinite(statistics?.dropped)?' · '+statistics.dropped+' dropped frames':'');
@@ -467,7 +476,10 @@ export function createLiveGrid(container, report) {
       mute() { video.muted = true; audio.textContent = 'Unmute'; },
     };
     expand.onclick = () => fullscreen(camera);
-    quality.onchange = () => start();
+    quality.onchange = () => {
+      if (quality.value === 'auto') preferredAutoProfile = undefined;
+      void start();
+    };
     audio.onclick = () => {
       const muted = !video.muted;
       if (!muted) {

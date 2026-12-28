@@ -1,7 +1,7 @@
 const timeText = new Intl.DateTimeFormat(undefined, {hour:'2-digit', minute:'2-digit', second:'2-digit'});
 const mediaURL = (route, values) => '/api/archive/' + route + '?' + new URLSearchParams(values);
 
-export function createArchiveBrowser(section) {
+export function createArchiveBrowser(section, getNvr = () => ({})) {
   const element = id => section.querySelector('#archive-' + id);
   const video = element('video');
   const day = element('date');
@@ -45,12 +45,29 @@ export function createArchiveBrowser(section) {
     video.load();
   }
 
-  function updateClip() {
+  const startInput=element('start'), endInput=element('end');
+  function updateClip(changed) {
     if (!selected) return;
-    const offset = Math.min(Math.ceil(selected.duration) - 1, Math.max(0, Math.floor(video.currentTime)));
-    element('clip').href = mediaURL('clip',{id:selected.id,offset});
-    element('clip-time').textContent = timeText.format(new Date(Date.parse(selected.start) + offset * 1000));
+    const duration=Math.max(1,Math.floor(selected.duration));
+    let start=Math.min(duration-1,Math.max(0,Number(startInput.value)));
+    let end=Math.min(duration,Math.max(1,Number(endInput.value)));
+    if(start>=end){if(changed==='start')end=start+1;else start=end-1;}
+    startInput.value=start; endInput.value=end;
+    element('start-time').textContent=timeText.format(new Date(Date.parse(selected.start)+start*1000));
+    element('end-time').textContent=timeText.format(new Date(Date.parse(selected.start)+end*1000));
+    element('range-highlight').style.left=(start/duration*100)+'%';
+    element('range-highlight').style.width=((end-start)/duration*100)+'%';
+    element('clip').href = mediaURL('clip',{id:selected.id,offset:start,duration:end-start});
+    element('clip-time').textContent = Math.floor((end-start)/60)+'m '+((end-start)%60)+'s selected';
   }
+  startInput.oninput=()=>updateClip('start');
+  endInput.oninput=()=>updateClip('end');
+  element('use-start').onclick=()=>{
+    if(selected){startInput.value=Math.floor(video.currentTime||0);updateClip('start');}
+  };
+  element('use-end').onclick=()=>{
+    if(selected){endInput.value=Math.ceil(video.currentTime||0);updateClip('end');}
+  };
 
   function openRecording(recording) {
     closeVideo();
@@ -58,6 +75,9 @@ export function createArchiveBrowser(section) {
     element('title').textContent = recording.cameraName + ' · ' + timeText.format(new Date(recording.start));
     element('player').hidden = false;
     video.src = mediaURL('media',{id:recording.id});
+    const duration=Math.max(1,Math.floor(recording.duration));
+    startInput.max=duration-1; endInput.max=duration;
+    startInput.value=0; endInput.value=Math.min(300,duration);
     updateClip();
     element('player').scrollIntoView({block:'nearest'});
     video.play().catch(() => {});
@@ -106,7 +126,92 @@ export function createArchiveBrowser(section) {
     }
   }
 
+  const backup = id => section.querySelector('#backup-' + id);
+  const chosenChannels=new Set();
+  function setBackupStatus(data){
+    backup('status').textContent=data.connected?'OneDrive connected':data.configured===false?'Setup unavailable':'Not connected';
+    backup('connect').disabled=data.configured===false;
+    backup('one-connect').hidden=Boolean(data.connected);
+    backup('one-ready').hidden=!data.connected;
+    if(data.connected)backup('folder').textContent=data.folder+' · automatic backup not enabled';
+  }
+  async function backupApi(action, data){
+    const r=await fetch('/api/backup/'+action,{
+      method:data===undefined?'GET':'POST',credentials:'same-origin',cache:'no-store',redirect:'error',
+      ...(data===undefined?{}:{headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})
+    });
+    const result=await r.json();
+    if(!r.ok)throw Error(result.error||'Backup setup request failed.');
+    return result;
+  }
+  async function connectionStatus(){
+    try{setBackupStatus(await backupApi('status'));}catch(error){backup('status').textContent='Unavailable';backup('message').textContent=error.message;}
+  }
+  backup('copy-command').onclick=async()=>{
+    try{
+      await navigator.clipboard.writeText(backup('command').textContent.trim());
+      backup('message').textContent='PowerShell command copied. Run it on your Windows PC.';
+    }catch{backup('message').textContent='Select and copy the PowerShell command manually.';}
+  };
+  backup('connect').onclick=async()=>{
+    const field=backup('token');
+    const token=field.value.trim();
+    if(!token){backup('message').textContent='Paste the connection token copied by PowerShell.';return;}
+    backup('connect').disabled=true;
+    backup('message').textContent='Verifying Microsoft sign-in and CCTV folder…';
+    try{
+      const result=await backupApi('onedrive/connect',{token});
+      field.value='';
+      setBackupStatus(result);
+      backup('message').textContent='OneDrive folder verified. Clear your clipboard. No footage has been uploaded; unattended backup still needs verification.';
+    }catch(error){field.value='';backup('message').textContent=error.message;}
+    finally{backup('connect').disabled=false;}
+  };
+  backup('disconnect').onclick=async()=>{
+    backup('disconnect').disabled=true;
+    try{setBackupStatus(await backupApi('onedrive/disconnect',{}));backup('token').value='';backup('message').textContent='OneDrive credentials removed from AmberSight.';}
+    catch(error){backup('message').textContent=error.message;}
+    finally{backup('disconnect').disabled=false;}
+  };
+  const yesterday=new Date();yesterday.setDate(yesterday.getDate()-1);
+  backup('date').value=[yesterday.getFullYear(),yesterday.getMonth()+1,yesterday.getDate()]
+    .map((part,index)=>String(part).padStart(index===0?4:2,'0')).join('-');
+  backup('date').max=backup('date').value;
+  function renderBackupCameras(){
+    const list=backup('cameras');list.replaceChildren();
+    const {client,channels}=getNvr();
+    backup('test').disabled=!client?.isRelay||!channels?.length;
+    if(!client?.isRelay||!channels?.length){list.textContent='Connect to your NVR using the hosted relay to select cameras.';return;}
+    for(const cam of channels){
+      const label=document.createElement('label');
+      const checkbox=document.createElement('input');checkbox.type='checkbox';checkbox.checked=chosenChannels.has(cam.channel);
+      checkbox.onchange=()=>{if(checkbox.checked)chosenChannels.add(cam.channel);else chosenChannels.delete(cam.channel);};
+      label.append(checkbox,document.createTextNode(cam.name||'Camera '+(cam.channel+1)));list.append(label);
+    }
+  }
+  backup('test').onclick=async()=>{
+    const {client,channels}=getNvr();
+    const selected=channels.filter(cam=>chosenChannels.has(cam.channel));
+    const result=backup('results');result.replaceChildren();
+    if(!selected.length){result.textContent='Select at least one camera.';return;}
+    backup('test').disabled=true;
+    try{
+      for(const cam of selected){
+        const row=document.createElement('p');row.className='record';row.textContent=(cam.name||'Camera '+(cam.channel+1))+' · Checking original Clear file…';result.append(row);
+        try{
+          await client.ensureSession();
+          const data=await client.call('/api/backup/source-test',{channel:cam.channel,date:backup('date').value});
+          const parts=[data.quality,data.resolution,data.codec,data.fps?data.fps+' FPS':null,data.bitrateKbps?data.bitrateKbps+' kbps':null,
+            data.fileBytes?(data.fileBytes/1000000000).toFixed(2)+' GB file':null,
+            Number.isFinite(data.sampleMbps)?data.sampleMbps.toFixed(1)+' Mbps sample transfer':null].filter(Boolean);
+          row.textContent=(cam.name||'Camera '+(cam.channel+1))+' · '+parts.join(' · ')+' · '+data.message;
+        }catch(error){row.textContent=(cam.name||'Camera '+(cam.channel+1))+' · '+error.message;}
+      }
+    }finally{backup('test').disabled=false;}
+  };
   async function enter(force = false) {
+    renderBackupCameras();
+    void connectionStatus();
     element('connection-status').textContent = 'Checking archive connection…';
     try {
       const status = await load('status');
@@ -130,9 +235,8 @@ export function createArchiveBrowser(section) {
   };
   camera.onchange = render;
   element('close').onclick = closeVideo;
-  video.ontimeupdate = video.onseeked = updateClip;
   video.onerror = () => {
     if (selected) element('player-status').textContent = 'This archive recording could not be opened.';
   };
-  return {enter,leave(){request?.abort();request=undefined;closeVideo();}};
+  return {enter,leave(){request?.abort();request=undefined;backup('token').value='';closeVideo();}};
 }

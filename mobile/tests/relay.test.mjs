@@ -201,7 +201,7 @@ test('Playback Cloud has a real disconnected state and its routes require site i
  assert.equal(noArchive.status,503);
 });
 
-test('Playback Cloud lists files and downloads a five-minute clip through its configured connector',async()=>{
+test('Playback Cloud lists files and passes a selected fifteen-minute clip to the connector',async()=>{
  const archive={...env,ARCHIVE_ORIGIN:'https://archive.example',ARCHIVE_TOKEN:'archive-secret',ARCHIVE_PROVIDER:'nas'};
  const seen=[];
  const fetcher=async(address,options)=>{
@@ -213,7 +213,7 @@ test('Playback Cloud lists files and downloads a five-minute clip through its co
    assert.equal(url.searchParams.get('date'),'2026-12-13');
    return Response.json({recordings:[{id:'a1',cameraId:'front-left',cameraName:'Front Left',start:'2026-12-13T08:00:00Z',duration:1500,token:'private'}]});
   }
-  assert.deepEqual(Object.fromEntries(url.searchParams),{id:'a1',offset:'600',duration:'300'});
+  assert.deepEqual(Object.fromEntries(url.searchParams),{id:'a1',offset:'600',duration:'900'});
   return new Response('video test data',{headers:{'Content-Type':'video/mp4'}});
  };
  const catalog=await relayFetch(req('/api/archive/catalog?date=2026-12-13'),archive,fetcher);
@@ -238,4 +238,115 @@ test('aborting a live request cancels the upstream body after response headers',
  controller.abort();
  assert.equal(upstreamCancelled,true);
  assert.deepEqual(new Uint8Array(await response.arrayBuffer()),Uint8Array.of(70,76,86));
+});
+
+function fakeBackupDb(){
+ const rows=new Map();
+ return {rows,prepare(sql){return {bind(...args){return {
+  async first(){return rows.get(args[0])||null;},
+  async run(){if(sql.startsWith('INSERT'))rows.set(args[0],{encrypted_connection:args[1],updated_at:args[2]});
+   else if(sql.startsWith('DELETE'))rows.delete(args[0]);else throw Error('Unexpected SQL');
+   return {success:true};}
+ };}};}};
+}
+
+const backupConfig=()=>({...env,DB:fakeBackupDb(),BACKUP_SEAL_KEY:'cd'.repeat(32),
+ RCLONE_ONEDRIVE_CLIENT_ID:'01234567-89ab-cdef-0123-456789abcdef',RCLONE_ONEDRIVE_CLIENT_SECRET:'mock-shared-key',
+ ONEDRIVE_BACKUP_FOLDER_LINK:'https://1drv.ms/f/c/example/test'});
+const rcloneToken=JSON.stringify({access_token:'paste-access-token',refresh_token:'paste-refresh-token',token_type:'Bearer'});
+const sampleFolder={id:'cctv-folder',folder:{},name:'CCTV',parentReference:{driveId:'drive-id'}};
+function microsoftMock({driveType='personal',shareFolder=sampleFolder,pathFolder=sampleFolder,refreshError,shareStatus=200}={}){
+ return async(address,options)=>{
+  const url=new URL(address);assert.equal(options.redirect,'error');
+  if(url.hostname==='login.microsoftonline.com'){
+   assert.equal(url.pathname,'/common/oauth2/v2.0/token');
+   assert.equal(options.body.get('grant_type'),'refresh_token');
+   assert.equal(options.body.get('client_id'),'01234567-89ab-cdef-0123-456789abcdef');
+   assert.equal(options.body.get('client_secret'),'mock-shared-key');
+   assert.equal(options.body.get('refresh_token'),'paste-refresh-token');
+   assert.equal(options.body.get('scope'),'https://graph.microsoft.com/Files.ReadWrite offline_access');
+   return refreshError?Response.json({error:refreshError,error_description:'do not echo paste-refresh-token'},{status:400}):
+    Response.json({access_token:'renewed-access-token',refresh_token:'rotated-refresh-token',expires_in:3600});
+  }
+  assert.equal(url.hostname,'graph.microsoft.com');
+  assert.equal(options.headers.Authorization,'Bearer renewed-access-token');
+  if(url.pathname==='/v1.0/me/drive')return Response.json({id:'drive-id',driveType});
+  if(url.pathname.startsWith('/v1.0/shares/u!')){
+   const encoded=url.pathname.split('/')[3].slice(2);
+   assert.equal(Buffer.from(encoded,'base64url').toString(),'https://1drv.ms/f/c/example/test');
+   return Response.json(shareFolder,{status:shareStatus});
+  }
+  assert.equal(url.pathname,'/v1.0/me/drive/root:/Documents/Backups/CCTV');
+  return Response.json(pathFolder);
+ };
+}
+test('rclone connection renews token, verifies personal drive and exact CCTV folder, seals the rotated token to the owner',async()=>{
+ const config=backupConfig(),DB=config.DB,fetcher=microsoftMock();
+ const done=await relayFetch(req('/api/backup/onedrive/connect',{method:'POST',body:{token:rcloneToken}}),config,fetcher);
+ assert.equal(done.status,200);
+ assert.deepEqual(await done.json(),{configured:true,connected:true,folder:'Documents/Backups/CCTV',automaticBackup:false});
+ assert.equal(DB.rows.size,1);
+ const ciphertext=DB.rows.get('owner').encrypted_connection;
+ for(const secret of ['paste-refresh-token','rotated-refresh-token','renewed-access-token','mock-shared-key'])assert.ok(!ciphertext.includes(secret));
+ const [iv,ct]=ciphertext.split('.');const k=await crypto.subtle.importKey('raw',Buffer.from(config.BACKUP_SEAL_KEY,'hex'),{name:'AES-GCM'},false,['decrypt']);
+ const data=JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM',iv:Buffer.from(iv,'base64url'),additionalData:new TextEncoder().encode('ambersight-onedrive-rclone-v1:owner')},k,Buffer.from(ct,'base64url'))));
+ assert.deepEqual(data,{method:'rclone',refreshToken:'rotated-refresh-token',driveId:'drive-id',folderId:'cctv-folder'});
+ const status=await relayFetch(req('/api/backup/status'),config,fetcher);assert.equal((await status.json()).connected,true);
+ DB.rows.set('different',DB.rows.get('owner'));
+ const wrong=await relayFetch(req('/api/backup/status',{user:'different'}),config,fetcher);assert.equal((await wrong.json()).connected,false);
+ await relayFetch(req('/api/backup/onedrive/disconnect',{method:'POST',body:{}}),config,fetcher);assert.equal(DB.rows.has('owner'),false);
+});
+test('rclone connection rejects wrong drive, mismatched share and missing verified link without storing tokens',async()=>{
+ for(const mock of [microsoftMock({driveType:'business'}),microsoftMock({shareFolder:{...sampleFolder,id:'other-folder'}}),
+  microsoftMock({pathFolder:{...sampleFolder,parentReference:{driveId:'other-drive'}}}),microsoftMock({shareStatus:404})]){
+  const config=backupConfig(),response=await relayFetch(req('/api/backup/onedrive/connect',{method:'POST',body:{token:rcloneToken}}),config,mock);
+  assert.equal(response.status,400);assert.equal(config.DB.rows.size,0);
+ }
+});
+test('rclone connection rejects malformed tokens, missing identity and cross-origin requests before contacting Microsoft',async()=>{
+ const config=backupConfig();
+ const forbidden=()=>{throw Error('Must not forward');};
+ for(const [data,expected] of [[{body:{token:'not a token'}},400],[{body:{token:JSON.stringify({access_token:'x'})}},400],[{user:'',body:{token:rcloneToken}},401],[{origin:'https://other.example',body:{token:rcloneToken}},403]]){
+  const r=await relayFetch(req('/api/backup/onedrive/connect',{method:'POST',...data}),config,forbidden);
+  assert.equal(r.status,expected);assert.equal(config.DB.rows.size,0);
+ }
+});
+test('rclone rejection never leaks access credentials or provider error body',async()=>{
+ const config=backupConfig(),r=await relayFetch(req('/api/backup/onedrive/connect',{method:'POST',body:{token:rcloneToken}}),config,microsoftMock({refreshError:'invalid_grant'}));
+ assert.equal(r.status,400);const output=await r.text();assert.match(output,/sign-in again/);assert.ok(!output.includes('paste-refresh-token'));assert.equal(config.DB.rows.size,0);
+});
+test('explicitly verified drive fallback works only for matching personal drive and correct path',async()=>{
+ const config={...backupConfig(),ONEDRIVE_EXPECTED_DRIVE_ID:'drive-id'};
+ const ok=await relayFetch(req('/api/backup/onedrive/connect',{method:'POST',body:{token:rcloneToken}}),config,microsoftMock({shareStatus:404}));
+ assert.equal(ok.status,200);assert.equal(config.DB.rows.size,1);
+ const wrong={...backupConfig(),ONEDRIVE_EXPECTED_DRIVE_ID:'different-drive'};
+ const bad=await relayFetch(req('/api/backup/onedrive/connect',{method:'POST',body:{token:rcloneToken}}),wrong,microsoftMock({shareStatus:404}));
+ assert.equal(bad.status,400);assert.equal(wrong.DB.rows.size,0);
+});
+test('preflight searches only original Clear files and verifies actual partial MP4 bytes without storing footage',async()=>{
+ const session=await login(),config={...env,DB:fakeBackupDb()};
+ const data=new Uint8Array(1048576);data.set([0,0,0,24,102,116,121,112]);
+ let commandCount=0;
+ const fetcher=async(address,options)=>{
+  const url=new URL(address);
+  if(url.searchParams.get('cmd')==='GetEnc'){commandCount++;return apiResponse({Enc:{mainStream:{width:3840,height:2160,vType:'h265',frameRate:25,bitRate:6144}}});}
+  if(url.searchParams.get('cmd')==='Search'){
+   commandCount++;const q=JSON.parse(options.body)[0].param.Search;
+   assert.equal(q.streamType,'main');assert.equal(q.channel,0);
+   return apiResponse({SearchResult:{File:[{name:'full-quality.mp4',StartTime:{hour:1},EndTime:{hour:2}}]}});
+  }
+  assert.equal(url.searchParams.get('cmd'),'Download');
+  assert.equal(url.searchParams.get('source'),'full-quality.mp4');
+  assert.equal(options.headers.Range,'bytes=0-1048575');
+  return new Response(data,{status:206,headers:{'Content-Type':'video/mp4','Content-Range':'bytes 0-1048575/2000000000'}});
+ };
+ const r=await relayFetch(req('/api/backup/source-test',{method:'POST',session,body:{channel:0,date:'2026-12-13'}}),config,fetcher);
+ assert.equal(r.status,200);const report=await r.json();assert.equal(commandCount,2);
+ assert.equal(report.resumable,true);assert.equal(report.resolution,'3840 × 2160');assert.equal(report.quality,'Clear');assert.equal(report.fileBytes,2000000000);assert.equal(report.sampledBytes,1048576);assert.equal(config.DB.rows.size,0);
+});
+test('archive rejects time ranges outside the hour',async()=>{
+ const archive={...env,ARCHIVE_ORIGIN:'https://archive.example',ARCHIVE_TOKEN:'archive-secret'};
+ for(const path of ['/api/archive/clip?id=a1&offset=3590&duration=20','/api/archive/clip?id=a1&offset=0&duration=0']){
+  const r=await relayFetch(req(path),archive,()=>{throw Error('Must not forward');});assert.equal(r.status,400);
+ }
 });

@@ -203,3 +203,17 @@ body:has(#recordings.show-recording:not([hidden])) footer { display: none; }
 .camera-feed:not(.has-video) .camera-backdrop,
 .camera-list.awaiting-feeds .camera-backdrop,
 .camera:is(:fullscreen, .camera-expanded) .camera-backdrop { visibility: hidden; }
+
+.archive-range { margin-top:16px; }
+.archive-range-track { height:12px; position:relative; background:#303942; border-radius:5px; overflow:hidden; }
+.archive-range-track span { position:absolute; height:100%; background:var(--amber); }
+.archive-range label { display:block; margin-top:12px; }
+.archive-range input[type=range] { display:block; width:100%; accent-color:var(--amber); }
+.archive-range output { float:right; font-variant-numeric:tabular-nums; }
+#backup-setup h3 { font-size:16px; }
+#backup-command { white-space:pre-wrap; overflow-wrap:anywhere; background:#151b21; border:1px solid #39424b; border-radius:6px; padding:12px; font-size:13px; user-select:all; }
+#backup-token { width:100%; margin:8px 0; }
+#backup-cameras { display:grid; gap:8px; margin:12px 0; }
+#backup-cameras label { display:flex; align-items:center; gap:10px; margin:0; }
+#backup-cameras input { width:18px; height:18px; accent-color:var(--amber); }
+#backup-results .record { align-items:flex-start; }

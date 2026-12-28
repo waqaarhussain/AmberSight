@@ -17,7 +17,7 @@ function rememberedValue(request){
 function origin(env){let u;try{u=new URL(env.NVR_ORIGIN)}catch{throw new RelayError(503,'The NVR relay is not configured.','config')}if(!['http:','https:'].includes(u.protocol)||u.username||u.password||u.pathname!=='/'||u.search||u.hash)throw new RelayError(503,'The NVR relay configuration is invalid.','config');return u.origin}
 function identity(request){const id=request.headers.get('oai-authenticated-user-id');if(!id)throw new RelayError(401,'Sign in to this private site with ChatGPT first.','identity');return id}
 function checkOrigin(request){const u=new URL(request.url);const supplied=request.headers.get('Origin');if(supplied&&supplied!==u.origin)throw new RelayError(403,'Cross-site requests are not allowed.','origin');const site=request.headers.get('Sec-Fetch-Site');if(site==='cross-site')throw new RelayError(403,'Cross-site requests are not allowed.','origin')}
-async function body(request){const length=Number(request.headers.get('Content-Length')||0);if(length>16384)throw new RelayError(413,'Request too large.');const reader=request.body?.getReader();if(!reader)throw new RelayError(400,'A JSON request is required.');const chunks=[];let size=0;try{while(true){const r=await reader.read();if(r.done)break;size+=r.value.byteLength;if(size>16384){await reader.cancel();throw new RelayError(413,'Request too large.')}chunks.push(r.value)}}finally{reader.releaseLock()}const all=new Uint8Array(size);let at=0;for(const x of chunks){all.set(x,at);at+=x.byteLength}try{const d=JSON.parse(decoder.decode(all));if(!d||typeof d!=='object'||Array.isArray(d))throw Error();return d}catch{throw new RelayError(400,'Invalid JSON request.')}}
+async function body(request,limit=16384){const length=Number(request.headers.get('Content-Length')||0);if(length>limit)throw new RelayError(413,'Request too large.');const reader=request.body?.getReader();if(!reader)throw new RelayError(400,'A JSON request is required.');const chunks=[];let size=0;try{while(true){const r=await reader.read();if(r.done)break;size+=r.value.byteLength;if(size>limit){await reader.cancel();throw new RelayError(413,'Request too large.')}chunks.push(r.value)}}finally{reader.releaseLock()}const all=new Uint8Array(size);let at=0;for(const x of chunks){all.set(x,at);at+=x.byteLength}try{const d=JSON.parse(decoder.decode(all));if(!d||typeof d!=='object'||Array.isArray(d))throw Error();return d}catch{throw new RelayError(400,'Invalid JSON request.')}}
 function b64(bytes){let s='';for(const b of bytes)s+=String.fromCharCode(b);return btoa(s).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'')}
 function unb64(s){if(!/^[A-Za-z0-9_-]+$/.test(s))throw Error();const raw=atob(s.replaceAll('-','+').replaceAll('_','/'));return Uint8Array.from(raw,c=>c.charCodeAt(0))}
 async function key(env){const s=env.NVR_SESSION_SECRET;if(typeof s!=='string'||!/^\w{64}$/.test(s)||!/^[0-9a-f]+$/i.test(s))throw new RelayError(503,'Secure relay sessions are not configured.','config');return crypto.subtle.importKey('raw',Uint8Array.from(s.match(/../g),x=>parseInt(x,16)),{name:'AES-GCM'},false,['encrypt','decrypt'])}
@@ -205,7 +205,10 @@ async function archiveFetch(request,url,env,fetcher){
    const offset=url.searchParams.get('offset');
    if(!/^\d{1,4}$/.test(offset||'')||Number(offset)>=3600)throw new RelayError(400,'Invalid clip start time.','archive');
    target.searchParams.set('offset',offset);
-   target.searchParams.set('duration','300');
+   const duration=url.searchParams.get('duration')??'300';
+   if(!/^\d{1,4}$/.test(duration)||Number(duration)<1||Number(offset)+Number(duration)>3600)
+    throw new RelayError(400,'Choose a valid time range within this recording hour.','archive');
+   target.searchParams.set('duration',duration);
   }
  }
  let response;
@@ -251,11 +254,171 @@ async function archiveFetch(request,url,env,fetcher){
  return new Response(response.body,{status:response.status,headers:output});
 }
 
+const BACKUP_FOLDER = 'Documents/Backups/CCTV';
+const MS_TOKEN = 'https://login.microsoftonline.com/common/oauth2/v2.0/token';
+const GRAPH = 'https://graph.microsoft.com/v1.0/';
+const BACKUP_SCOPE = 'https://graph.microsoft.com/Files.ReadWrite offline_access';
+const BACKUP_TOKEN_LIMIT = 32768;
+function backupConfigured(env) {
+ return /^[0-9a-f]{64}$/i.test(env.BACKUP_SEAL_KEY||'')&&
+  /^[0-9a-f-]{36}$/i.test(env.RCLONE_ONEDRIVE_CLIENT_ID||'')&&
+  Boolean(env.RCLONE_ONEDRIVE_CLIENT_SECRET&&env.ONEDRIVE_BACKUP_FOLDER_LINK);
+}
+function requireBackupConfig(env){
+ if(!backupConfigured(env))throw new RelayError(503,'OneDrive backup is not configured on the hosted server.','backup-config');
+}
+async function backupKey(env){
+ requireBackupConfig(env);
+ return crypto.subtle.importKey('raw',Uint8Array.from(env.BACKUP_SEAL_KEY.match(/../g),x=>parseInt(x,16)),{name:'AES-GCM'},false,['encrypt','decrypt']);
+}
+function backupAAD(owner){return encoder.encode('ambersight-onedrive-rclone-v1:'+owner);}
+async function sealBackup(connection,owner,env){
+ const iv=crypto.getRandomValues(new Uint8Array(12));
+ const ct=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:backupAAD(owner)},await backupKey(env),encoder.encode(JSON.stringify(connection)));
+ return b64(iv)+'.'+b64(new Uint8Array(ct));
+}
+async function unsealBackup(raw,owner,env){
+ if(!backupConfigured(env)||typeof raw!=='string'||raw.length>100000)return null;
+ try{
+  const [iv,ct,extra]=raw.split('.');
+  if(extra!==undefined)return null;
+  const bytes=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(iv),additionalData:backupAAD(owner)},await backupKey(env),unb64(ct));
+  const data=JSON.parse(decoder.decode(bytes));
+  return data.method==='rclone'&&typeof data.refreshToken==='string'&&typeof data.folderId==='string'&&typeof data.driveId==='string'?data:null;
+ }catch{return null;}
+}
+function validToken(value){
+ return typeof value==='string'&&value.length>0&&value.length<=BACKUP_TOKEN_LIMIT&&!/[\x00-\x1f\x7f]/.test(value);
+}
+function parseRcloneToken(raw){
+ let parsed;try{if(typeof raw!=='string'||raw.length>70000)throw Error();parsed=JSON.parse(raw.trim());}catch{throw new RelayError(400,'Paste the complete connection token copied by PowerShell.','onedrive');}
+ if(!validToken(parsed?.access_token)||!validToken(parsed?.refresh_token))throw new RelayError(400,'Paste the complete connection token copied by PowerShell.','onedrive');
+ return parsed.refresh_token;
+}
+async function microsoftJson(response){
+ try{return JSON.parse(decoder.decode(await readLimited(response,65536)));}
+ catch{throw new RelayError(502,'Microsoft returned an unreadable response. Retry the connection.','onedrive');}
+}
+async function refreshMicrosoft(env,token,fetcher){
+ requireBackupConfig(env);
+ const response=await fetcher(MS_TOKEN,{method:'POST',redirect:'error',signal:AbortSignal.timeout(20000),
+  headers:{'Content-Type':'application/x-www-form-urlencoded'},body:new URLSearchParams({
+   grant_type:'refresh_token',client_id:env.RCLONE_ONEDRIVE_CLIENT_ID,client_secret:env.RCLONE_ONEDRIVE_CLIENT_SECRET,
+   refresh_token:token,scope:BACKUP_SCOPE
+  })});
+ const result=await microsoftJson(response);
+ if(!response.ok||!validToken(result.access_token)){
+  const detail=result.error==='invalid_grant'||result.error==='interaction_required'?'Microsoft access expired. Run the PowerShell sign-in again.':
+   result.error==='invalid_client'?'Microsoft rejected the shared rclone sign-in.':'Microsoft could not renew access. Retry or reconnect OneDrive.';
+  throw new RelayError(400,detail,'onedrive');
+ }
+ return {accessToken:result.access_token,refreshToken:validToken(result.refresh_token)?result.refresh_token:token};
+}
+async function graphJson(path,token,fetcher){
+ const response=await fetcher(GRAPH+path,{headers:{Authorization:'Bearer '+token,Accept:'application/json'},redirect:'error',signal:AbortSignal.timeout(15000)});
+ return {ok:response.ok,data:await microsoftJson(response)};
+}
+async function resolveBackupFolder(env,token,fetcher){
+ const owner=await graphJson('me/drive?$select=id,driveType',token,fetcher);
+ if(!owner.ok||owner.data.driveType!=='personal'||typeof owner.data.id!=='string')throw new RelayError(400,'Sign in with your personal Microsoft account.','onedrive-folder');
+ let link;try{link=new URL(env.ONEDRIVE_BACKUP_FOLDER_LINK);}catch{}
+ if(!link||link.protocol!=='https:'||!['1drv.ms','onedrive.live.com','onedrive.com'].includes(link.hostname)||link.username||link.password)
+  throw new RelayError(503,'The configured CCTV folder link is invalid.','backup-config');
+ const driveId=owner.data.id;
+ const share='u!'+b64(encoder.encode(env.ONEDRIVE_BACKUP_FOLDER_LINK));
+ const query='?$select=id,name,folder,parentReference';
+ const byLink=await graphJson('shares/'+share+'/driveItem'+query,token,fetcher);
+ const path=BACKUP_FOLDER.split('/').map(encodeURIComponent).join('/');
+ const byPath=await graphJson('me/drive/root:/'+path+query,token,fetcher);
+ const folder=byPath.data;
+ if(!byPath.ok||!folder.folder||folder.name!=='CCTV'||typeof folder.id!=='string'||folder.parentReference?.driveId?.toLowerCase()!==driveId.toLowerCase())
+  throw new RelayError(400,'Could not find Documents/Backups/CCTV in your personal OneDrive. Check the account and folder.','onedrive-folder');
+ if(byLink.ok){
+  if(!byLink.data.folder||byLink.data.id!==folder.id||byLink.data.parentReference?.driveId?.toLowerCase()!==driveId.toLowerCase())
+   throw new RelayError(400,'The Microsoft account or folder does not match your CCTV link.','onedrive-folder');
+ }else if(!env.ONEDRIVE_EXPECTED_DRIVE_ID||driveId.toLowerCase()!==env.ONEDRIVE_EXPECTED_DRIVE_ID.toLowerCase()){
+  throw new RelayError(400,'Could not verify the supplied CCTV folder link.','onedrive-folder');
+ }
+ return {driveId,folderId:folder.id};
+}
+async function backupRoute(request,url,env,fetcher) {
+ const owner=identity(request);
+ const action=url.pathname.slice('/api/backup/'.length);
+ if(!env.DB)throw new RelayError(503,'The backup connection database is not available.','backup-config');
+ if(action==='status'&&request.method==='GET'){
+  const row=await env.DB.prepare('SELECT encrypted_connection, updated_at FROM archive_onedrive_connection WHERE owner_id = ?').bind(owner).first();
+  const connection=await unsealBackup(row?.encrypted_connection,owner,env);
+  return json({configured:backupConfigured(env),connected:Boolean(connection?.refreshToken),folder:BACKUP_FOLDER,
+   updatedAt:connection?row.updated_at:null,automaticBackup:false});
+ }
+ if(request.method!=='POST')throw new RelayError(405,'Backup setup requires POST.','backup');
+ if(action==='onedrive/connect'){
+  requireBackupConfig(env);
+  const {token}=await body(request,80000);
+  const rawRefresh=parseRcloneToken(token);
+  const renewed=await refreshMicrosoft(env,rawRefresh,fetcher);
+  const folder=await resolveBackupFolder(env,renewed.accessToken,fetcher);
+  const connection=await sealBackup({method:'rclone',refreshToken:renewed.refreshToken,...folder},owner,env);
+  const saved=await env.DB.prepare('INSERT INTO archive_onedrive_connection (owner_id,encrypted_connection,updated_at) VALUES (?,?,?) ON CONFLICT(owner_id) DO UPDATE SET encrypted_connection=excluded.encrypted_connection,updated_at=excluded.updated_at').bind(owner,connection,Date.now()).run();
+  if(!saved.success)throw new RelayError(503,'Could not save the encrypted connection. Retry the connection.','backup-config');
+  return json({configured:true,connected:true,folder:BACKUP_FOLDER,automaticBackup:false});
+ }
+ if(action==='onedrive/disconnect'){
+  await env.DB.prepare('DELETE FROM archive_onedrive_connection WHERE owner_id = ?').bind(owner).run();
+  return json({configured:backupConfigured(env),connected:false,folder:BACKUP_FOLDER,automaticBackup:false});
+ }
+ if(action==='source-test'){
+  const active=await session(request,env);
+  const data=await body(request);
+  const ch=channel(data.channel);
+  const day=typeof data.date==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(data.date)?data.date:null;
+  if(!day||!Number.isFinite(Date.parse(day+'T00:00:00Z')))throw new RelayError(400,'Choose a completed recording date.','backup-source');
+  const [year,mon,dayNum]=day.split('-').map(Number);
+  const localDay=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/London',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date()).reduce((o,v)=>(o[v.type]=v.value,o),{});
+  if(day>=localDay.year+'-'+localDay.month+'-'+localDay.day)throw new RelayError(400,'Choose yesterday or an earlier date to test a completed recording.','backup-source');
+  let enc={};
+  try{const value=await command(env,'GetEnc',{channel:ch},active.token,fetcher);enc=value.Enc?.mainStream||{};}catch{}
+  const result=await command(env,'Search',{Search:{channel:ch,onlyStatus:0,streamType:'main',
+   StartTime:{year,mon,day:dayNum,hour:0,min:0,sec:0},EndTime:{year,mon,day:dayNum,hour:23,min:59,sec:59}}},active.token,fetcher);
+  const files=result.SearchResult?.File;
+  const file=Array.isArray(files)?files.find(f=>typeof f?.name==='string'&&f.name&&f.name.length<=1024&&f.StartTime&&f.EndTime):null;
+  if(!file)throw new RelayError(404,'No completed Clear recordings were found for this camera and date.','backup-source');
+  const download=new URL('/cgi-bin/api.cgi',origin(env));
+  download.search=new URLSearchParams({cmd:'Download',source:file.name,output:'recording.mp4',token:active.token});
+  const started=Date.now();
+  const sampleSize=1024*1024;
+  const response=await upstream(download.toString(),{headers:{Accept:'video/mp4, application/octet-stream',Range:'bytes=0-'+(sampleSize-1)},signal:request.signal},fetcher,20000);
+  const type=response.headers.get('Content-Type')?.split(';')[0].trim();
+  const range=/^bytes 0-(\d+)\/(\d+)$/.exec(response.headers.get('Content-Range')||'');
+  const total=range?Number(range[2]):Number(response.headers.get('Content-Length')||0);
+  const expected=Math.min(sampleSize,total);
+  let supported=response.status===206&&Boolean(range)&&Number(range[1])===expected-1&&total>32&&['video/mp4','application/octet-stream'].includes(type);
+  let sampledBytes=0;
+  if(supported){
+   const sample=await readLimited(response,sampleSize);
+   sampledBytes=sample.byteLength;
+   supported=sampledBytes===expected&&String.fromCharCode(...sample.subarray(4,8))==='ftyp';
+  }else await response.body?.cancel();
+  const elapsedMs=Math.max(1,Date.now()-started);
+  const dimensions=Number.isFinite(Number(enc.width))&&Number.isFinite(Number(enc.height))&&Number(enc.width)>0&&Number(enc.height)>0?
+   Number(enc.width)+' × '+Number(enc.height):typeof enc.size==='string'?enc.size.slice(0,80):null;
+  const start=typeof file.StartTime==='object'?file.StartTime:null,end=typeof file.EndTime==='object'?file.EndTime:null;
+  return json({channel:ch,quality:'Clear',resolution:dimensions,codec:typeof enc.vType==='string'?enc.vType.slice(0,20):null,
+   fps:Number(enc.frameRate)||null,bitrateKbps:Number(enc.bitRate)||null,recordingFound:true,
+   start,end,fileBytes:Number.isSafeInteger(total)&&total>0?total:null,resumable:supported,elapsedMs,
+   sampledBytes,sampleMbps:supported?sampledBytes*8/elapsedMs/1000:null,
+   message:supported?'The NVR supports byte-range access to an original Clear recording. No footage was uploaded.':
+    'Original file found, but byte-range downloads could not be verified. Automatic backup is not ready.'});
+ }
+ throw new RelayError(404,'Backup setup route not found.','backup');
+}
+
 export async function handleApi(request,env,fetcher=fetch){const url=new URL(request.url);checkOrigin(request);const path=url.pathname;
  // Read-only connectivity check. Access is still restricted by the private Sites gate.
  if(path==='/api/relay/health'&&request.method==='GET'){try{const r=await upstream(new URL('/',origin(env)).toString(),{method:'GET'},fetcher,8000);const status=r.status;const bytes=await readLimited(r,2097152);const text=decoder.decode(bytes);return json({reachable:status===200&&/reolink/i.test(text),status,relay:true})}catch(e){return json({reachable:false,relay:true,error:e instanceof RelayError?e.message:'Connectivity check failed.'},502)}}
  identity(request);
  if(path.startsWith('/api/archive/'))return archiveFetch(request,url,env,fetcher);
+ if(path.startsWith('/api/backup/'))return backupRoute(request,url,env,fetcher);
  if(path==='/api/relay/config'&&request.method==='GET'){const u=new URL(origin(env));return json({origin:u.origin,host:u.hostname,protocol:u.protocol.slice(0,-1),port:u.port||({http:80,https:443})[u.protocol.slice(0,-1)],relay:true,rtmpPort:Number(env.NVR_RTMP_PORT||1935),transport:u.protocol==='http:'?'HTTP from relay to NVR':'HTTPS from relay to NVR'})}
  if(path==='/api/relay/login'&&request.method==='POST'){
   await key(env);

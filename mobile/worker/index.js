@@ -56,7 +56,7 @@ async function authenticate(request,env,username,password,fetcher){
 }
 async function upstream(url,options={},fetcher=fetch,timeout=12000){const controller=new AbortController();let disconnect;const signal=options.signal;if(signal){if(signal.aborted)controller.abort();else{disconnect=()=>controller.abort();signal.addEventListener('abort',disconnect,{once:true})}}const timer=setTimeout(()=>controller.abort(),timeout);try{const r=await fetcher(url,{...options,redirect:'manual',signal:controller.signal});if(r.status>=300&&r.status<400){await r.body?.cancel();throw new RelayError(502,'NVR redirected the request. Check the configured protocol and port.','redirect')}return r}catch(e){if(e instanceof RelayError)throw e;throw new RelayError(502,e.name==='AbortError'?'NVR did not respond before the timeout.':'The hosted relay could not connect to the NVR. Check DDNS, forwarding, or certificate trust.','upstream')}finally{clearTimeout(timer);if(disconnect)signal.removeEventListener('abort',disconnect)}}
 async function readLimited(response,limit=1048576){const reader=response.body?.getReader();if(!reader)throw new RelayError(502,'NVR returned an empty response.','format');const chunks=[];let size=0;const timer=setTimeout(()=>reader.cancel(),12000);try{while(true){const r=await reader.read();if(r.done)break;size+=r.value.byteLength;if(size>limit){await reader.cancel();throw new RelayError(502,'NVR response exceeded the limit.','format')}chunks.push(r.value)}const all=new Uint8Array(size);let at=0;for(const b of chunks){all.set(b,at);at+=b.length}return all}finally{clearTimeout(timer);reader.releaseLock()}}
-async function command(env,cmd,param,token,fetcher){const u=new URL('/cgi-bin/api.cgi',origin(env));u.searchParams.set('cmd',cmd);if(token)u.searchParams.set('token',token);const r=await upstream(u.toString(),{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify([{cmd,action:0,param}])},fetcher);if(!r.ok){await r.body?.cancel();throw new RelayError(502,'NVR returned HTTP '+r.status+'.','upstream')}let data;try{data=JSON.parse(decoder.decode(await readLimited(r)))}catch(e){if(e instanceof RelayError)throw e;throw new RelayError(502,'NVR response was not Reolink API JSON.','format')}const row=Array.isArray(data)?data[0]:null;if(!row||typeof row.code!=='number')throw new RelayError(502,'NVR returned an unrecognised API response.','format');if(row.code!==0){const n=Number(row.error?.rspCode);throw new RelayError(cmd==='Login'?401:400,(cmd==='Login'?'NVR rejected the login':'NVR rejected '+cmd)+(Number.isFinite(n)?' (code '+n+')':'')+'.','nvr',n)}return row.value||{}}
+async function command(env,cmd,param,token,fetcher,timeout=12000){const u=new URL('/cgi-bin/api.cgi',origin(env));u.searchParams.set('cmd',cmd);if(token)u.searchParams.set('token',token);const r=await upstream(u.toString(),{method:'POST',cache:'no-store',headers:{'Content-Type':'application/json'},body:JSON.stringify([{cmd,action:0,param}])},fetcher,timeout);if(!r.ok){await r.body?.cancel();throw new RelayError(502,'NVR returned HTTP '+r.status+'.','upstream')}let data;try{data=JSON.parse(decoder.decode(await readLimited(r)))}catch(e){if(e instanceof RelayError)throw e;throw new RelayError(502,'NVR response was not Reolink API JSON.','format')}const row=Array.isArray(data)?data[0]:null;if(!row||typeof row.code!=='number')throw new RelayError(502,'NVR returned an unrecognised API response.','format');if(row.code!==0){const n=Number(row.error?.rspCode);throw new RelayError(cmd==='Login'?401:400,(cmd==='Login'?'NVR rejected the login':'NVR rejected '+cmd)+(Number.isFinite(n)?' (code '+n+')':'')+'.','nvr',n)}return row.value||{}}
 function channel(value){const c=Number(value);if(!Number.isInteger(c)||c<0||c>127)throw new RelayError(400,'Invalid camera channel.');return c}
 function quality(value){if(!['main','sub'].includes(value))throw new RelayError(400,'Choose main or sub stream.');return value}
 function validateTime(t){if(!t||!['year','mon','day','hour','min','sec'].every(k=>Number.isInteger(t[k])))throw new RelayError(400,'Invalid recording time.');if(t.year<2000||t.year>2200||t.mon<1||t.mon>12||t.day<1||t.day>31||t.hour<0||t.hour>23||t.min<0||t.min>59||t.sec<0||t.sec>59)throw new RelayError(400,'Invalid recording time.');return{year:t.year,mon:t.mon,day:t.day,hour:t.hour,min:t.min,sec:t.sec}}
@@ -341,6 +341,161 @@ async function resolveBackupFolder(env,token,fetcher){
  }
  return {driveId,folderId:folder.id};
 }
+// Only a manually requested, short existing recording can be copied here.
+const TEST_SECONDS=30;
+const TEST_MAX_BYTES=40*1024*1024;
+function recordingClock(time){
+ const t=validateTime(time);
+ return Date.UTC(t.year,t.mon-1,t.day,t.hour,t.min,t.sec);
+}
+function clockParts(ms){const d=new Date(ms);return{year:d.getUTCFullYear(),mon:d.getUTCMonth()+1,day:d.getUTCDate(),hour:d.getUTCHours(),min:d.getUTCMinutes(),sec:d.getUTCSeconds()};}
+function dateWindow(date,time){
+ if(typeof date!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(date)||typeof time!=='string'||!/^([01]\d|2[0-3]):[0-5]\d$/.test(time))throw new RelayError(400,'Choose a completed recording date and start time.','backup-test');
+ const local=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/London',year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(new Date()).reduce((o,v)=>(o[v.type]=v.value,o),{});
+ const today=local.year+'-'+local.month+'-'+local.day;
+ const start=Date.parse(date+'T'+time+':00Z');
+ if(!Number.isFinite(start)||new Date(start).toISOString().slice(0,10)!==date||date>=today)throw new RelayError(400,'Choose yesterday or an earlier completed date.','backup-test');
+ return {start,end:start+TEST_SECONDS*1000,StartTime:clockParts(start),EndTime:clockParts(start+TEST_SECONDS*1000)};
+}
+// Inspect container metadata, not the camera's current encoder settings.
+// No decoding or re-encoding; the bytes validated here are the bytes uploaded.
+export function inspectTestMp4(bytes){
+ const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+ const word=at=>String.fromCharCode(...bytes.subarray(at,at+4));
+ function boxes(start,end){
+  const list=[];let at=start;
+  while(at<end){
+   if(end-at<8||list.length>20000)throw Error('Invalid MP4 box');
+   let size=view.getUint32(at),head=8;const type=word(at+4);
+   if(size===1){if(end-at<16)throw Error('Invalid MP4 box');size=Number(view.getBigUint64(at+8));head=16;}
+   if(size===0)size=end-at;
+   if(!Number.isSafeInteger(size)||size<head||at+size>end)throw Error('Incomplete MP4');
+   list.push({type,begin:at+head,end:at+size});at+=size;
+  }
+  return list;
+ }
+ const find=(p,type)=>boxes(p.begin,p.end).find(b=>b.type===type);
+ const top=boxes(0,bytes.length);
+ if(!top.some(x=>x.type==='ftyp')||!top.some(x=>x.type==='mdat'&&x.end>x.begin))throw Error('Not a complete MP4');
+ const moov=top.find(x=>x.type==='moov');if(!moov)throw Error('Missing MP4 metadata');
+ for(const track of boxes(moov.begin,moov.end).filter(x=>x.type==='trak')){
+  const media=find(track,'mdia');if(!media)continue;
+  const handler=find(media,'hdlr');if(!handler||handler.end-handler.begin<12||word(handler.begin+8)!=='vide')continue;
+  const mdhd=find(media,'mdhd'),minf=find(media,'minf'),stbl=minf&&find(minf,'stbl'),stsd=stbl&&find(stbl,'stsd');
+  if(!mdhd||!stsd||stsd.end-stsd.begin<8)throw Error('Missing video metadata');
+  const version=bytes[mdhd.begin];const offset=version===1?20:version===0?12:-1;
+  if(offset<0||mdhd.end-mdhd.begin<offset+(version===1?12:8))throw Error('Invalid video duration');
+  const timescale=view.getUint32(mdhd.begin+offset),ticks=version===1?Number(view.getBigUint64(mdhd.begin+offset+4)):view.getUint32(mdhd.begin+offset+4);
+  const duration=ticks/timescale;
+  const entries=boxes(stsd.begin+8,stsd.end);
+  const desc=entries.find(x=>['avc1','avc3','hvc1','hev1'].includes(x.type));
+  if(!desc||desc.end-desc.begin<28)throw Error('Unsupported video sample entry');
+  const width=view.getUint16(desc.begin+24),height=view.getUint16(desc.begin+26);
+  if(!width||!height||width>8192||height>8192||!Number.isFinite(duration)||duration<=0||duration>TEST_SECONDS+10)throw Error('Invalid or oversized video duration');
+  let fps=null;const stts=find(stbl,'stts');
+  if(stts&&stts.end-stts.begin>=8){
+   const count=view.getUint32(stts.begin+4);if(count<10000&&stts.begin+8+count*8<=stts.end){let samples=0,total=0;for(let i=0;i<count;i++){const pos=stts.begin+8+i*8,n=view.getUint32(pos);samples+=n;total+=n*view.getUint32(pos+4);}if(samples&&total&&timescale)fps=Math.round(samples*timescale/total*100)/100;}
+  }
+  return {width,height,codec:desc.type.startsWith('avc')?'H.264':'H.265',duration:Math.round(duration*100)/100,fps};
+ }
+ throw Error('No video track found');
+}
+async function boundedTestDownload(env,token,file,fetcher,signal){
+ const url=new URL('/cgi-bin/api.cgi',origin(env));
+ url.search=new URLSearchParams({cmd:'Download',source:file.name,output:'ambersight-test.mp4',token});
+ const controller=new AbortController();
+ const abort=()=>controller.abort();
+ if(signal?.aborted)abort();else signal?.addEventListener('abort',abort,{once:true});
+ const timer=setTimeout(abort,90000);
+ let reader;
+ try{
+  const response=await fetcher(url.toString(),{headers:{Accept:'video/mp4, application/octet-stream'},redirect:'error',signal:controller.signal});
+  const type=response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase(),length=Number(response.headers.get('Content-Length')||0);
+  if(response.status!==200||!['video/mp4','application/octet-stream','application/mp4'].includes(type)||length>TEST_MAX_BYTES||!response.body){await response.body?.cancel();throw new RelayError(422,'The NVR did not supply a bounded MP4 clip. No upload was made.','backup-test');}
+  // One bounded allocation; never load a full-hour recording into the Worker.
+  const bytes=new Uint8Array(TEST_MAX_BYTES);let offset=0;
+  reader=response.body.getReader();
+  while(true){
+   const p=await reader.read();if(p.done)break;
+   if(offset+p.value.byteLength>TEST_MAX_BYTES){await reader.cancel();throw new RelayError(422,'The NVR returned more than the 40 MiB test limit. No upload was made.','backup-test');}
+   bytes.set(p.value,offset);offset+=p.value.byteLength;
+  }
+  if(controller.signal.aborted||offset<32||(length&&offset!==length))throw new RelayError(422,'The NVR clip was incomplete. No upload was made.','backup-test');
+  return bytes.subarray(0,offset);
+ }catch(e){if(e instanceof RelayError)throw e;throw new RelayError(502,'Could not finish the short NVR clip download. No upload was made.','backup-test');}
+ finally{clearTimeout(timer);signal?.removeEventListener('abort',abort);reader?.releaseLock();}
+}
+async function getOneoffClip(env,token,ch,window,fetcher,signal){
+ let fragment,fragmentError;
+ try{
+  const native=await command(env,'NvrDownload',{NvrDownload:{channel:ch,streamType:'main',StartTime:window.StartTime,EndTime:window.EndTime}},token,fetcher,30000);
+  const candidates=Array.isArray(native.fileList)?native.fileList:[];
+  const selected=candidates.find(f=>typeof f?.fileName==='string'&&f.fileName.length<=1024&&Number(f.fileSize)>0&&Number(f.fileSize)<=TEST_MAX_BYTES);
+  if(selected)fragment={name:selected.fileName};
+  if(fragment){
+   const bytes=await boundedTestDownload(env,token,fragment,fetcher,signal);
+   const video=inspectTestMp4(bytes);
+   return {bytes,video,source:'NVR time-range export'};
+  }
+ }catch(e){fragmentError=e;}
+ if(signal?.aborted)throw new RelayError(499,'Test cancelled. No upload was made.','backup-test');
+ // Some firmware cannot download its own fragment names. Only fall back to
+ // an already-short native recording touching the requested time, never an hour.
+ let files=[];
+ try{const result=await command(env,'Search',{Search:{channel:ch,onlyStatus:0,streamType:'main',StartTime:window.StartTime,EndTime:window.EndTime}},token,fetcher);files=result.SearchResult?.File||[];}catch{}
+ const selected=Array.isArray(files)?files.find(f=>{
+  try{const a=recordingClock(f.StartTime),b=recordingClock(f.EndTime),duration=(b-a)/1000;return typeof f.name==='string'&&f.name.length<=1024&&a<window.end&&b>window.start&&duration>0&&duration<=TEST_SECONDS+10;}catch{return false;}
+ }):null;
+ if(selected){
+  const bytes=await boundedTestDownload(env,token,{name:selected.name},fetcher,signal);
+  try{return {bytes,video:inspectTestMp4(bytes),source:'Original short NVR recording'};}
+  catch{throw new RelayError(422,'The downloaded MP4 was incomplete, unsupported or longer than the test limit. No upload was made.','backup-test');}
+ }
+ throw new RelayError(422,fragmentError?'The NVR did not return a usable short Clear MP4, and no small original recording exists at that time. No upload was made.':'No short Clear recording was available at that time. No upload was made.','backup-test');
+}
+async function runOneoffTest(request,owner,env,fetcher){
+ requireBackupConfig(env);
+ const active=await session(request,env),data=await body(request);
+ if(!Number.isInteger(data.channel))throw new RelayError(400,'Select one camera for the manual test.','backup-test');
+ const ch=channel(data.channel);
+ const window=dateWindow(data.date,data.time);
+ const row=await env.DB.prepare('SELECT encrypted_connection, updated_at FROM archive_onedrive_connection WHERE owner_id = ?').bind(owner).first();
+ const connection=await unsealBackup(row?.encrypted_connection,owner,env);
+ if(!connection)throw new RelayError(409,'Connect OneDrive before running the upload test.','backup-test');
+ const job=crypto.randomUUID(),now=Date.now();
+ const lock=await env.DB.prepare("INSERT INTO archive_oneoff_test (owner_id,job_id,lease_until,status,updated_at) VALUES (?,?,?,'running',?) ON CONFLICT(owner_id) DO UPDATE SET job_id=excluded.job_id,lease_until=excluded.lease_until,status='running',result_json=NULL,updated_at=excluded.updated_at WHERE archive_oneoff_test.lease_until <= ?").bind(owner,job,now+420000,now,now).run();
+ if(!lock.success||lock.meta?.changes!==1)throw new RelayError(409,'A manual upload test is already in progress. Check its result before retrying.','backup-test');
+ async function finish(status,value){await env.DB.prepare('UPDATE archive_oneoff_test SET status=?,result_json=?,lease_until=0,updated_at=? WHERE owner_id=? AND job_id=?').bind(status,JSON.stringify(value),Date.now(),owner,job).run();}
+ try{
+  const began=Date.now();
+  const clip=await getOneoffClip(env,active.token,ch,window,fetcher,request.signal);
+  const nvrElapsedMs=Math.max(1,Date.now()-began);
+  const renewed=await refreshMicrosoft(env,connection.refreshToken,fetcher);
+  // Save rotated token before further Graph calls. Never restore a disconnected
+  // or replaced connection or overwrite another writer's token.
+  const encrypted=await sealBackup({...connection,refreshToken:renewed.refreshToken},owner,env);
+  const changed=await env.DB.prepare('UPDATE archive_onedrive_connection SET encrypted_connection=?,updated_at=? WHERE owner_id=? AND encrypted_connection=?').bind(encrypted,Date.now(),owner,row.encrypted_connection).run();
+  if(!changed.success||changed.meta?.changes!==1)throw new RelayError(409,'OneDrive connection changed during the test. Retry after checking the connection.','backup-test');
+  const folder=await resolveBackupFolder(env,renewed.accessToken,fetcher);
+  if(folder.driveId.toLowerCase()!==connection.driveId.toLowerCase()||folder.folderId!==connection.folderId)throw new RelayError(409,'The verified CCTV destination changed. Reconnect OneDrive; no upload was made.','backup-test');
+  const name='TEST-Camera-'+(ch+1)+'-'+data.date+'-'+data.time.replace(':','')+'-'+job+'.mp4';
+  const path='me/drive/items/'+encodeURIComponent(folder.folderId)+':/'+encodeURIComponent(name)+':/content';
+  const check=await env.DB.prepare('SELECT encrypted_connection, updated_at FROM archive_onedrive_connection WHERE owner_id = ?').bind(owner).first();
+  if(check?.encrypted_connection!==encrypted||request.signal?.aborted)throw new RelayError(409,'Connection changed or test cancelled. No upload was made.','backup-test');
+  const uploadStart=Date.now();
+  const result=await fetcher(GRAPH+path,{method:'PUT',headers:{Authorization:'Bearer '+renewed.accessToken,'Content-Type':'video/mp4'},body:clip.bytes,redirect:'error',signal:AbortSignal.timeout(90000)});
+  const uploaded=await microsoftJson(result);
+  if(!result.ok||typeof uploaded.id!=='string'||uploaded.name!==name||Number(uploaded.size)!==clip.bytes.byteLength||uploaded.parentReference?.id!==folder.folderId)
+   throw new RelayError(502,'OneDrive did not confirm the complete test file. Check the CCTV folder before retrying.','backup-test');
+  const report={uploaded:true,fileName:name,folder:BACKUP_FOLDER,channel:ch,date:data.date,time:data.time,source:clip.source,...clip.video,fileBytes:clip.bytes.byteLength,nvrElapsedMs,uploadElapsedMs:Math.max(1,Date.now()-uploadStart),automaticBackup:false};
+  await finish('success',report);
+  return json(report);
+ }catch(error){
+  const message=error instanceof RelayError?error.message:'The manual test could not complete. Check the CCTV folder before retrying.';
+  await finish('failed',{error:message});
+  throw error instanceof RelayError?error:new RelayError(502,message,'backup-test');
+ }
+}
 async function backupRoute(request,url,env,fetcher) {
  const owner=identity(request);
  const action=url.pathname.slice('/api/backup/'.length);
@@ -348,8 +503,10 @@ async function backupRoute(request,url,env,fetcher) {
  if(action==='status'&&request.method==='GET'){
   const row=await env.DB.prepare('SELECT encrypted_connection, updated_at FROM archive_onedrive_connection WHERE owner_id = ?').bind(owner).first();
   const connection=await unsealBackup(row?.encrypted_connection,owner,env);
+  const last=await env.DB.prepare('SELECT status,result_json,lease_until,updated_at FROM archive_oneoff_test WHERE owner_id = ?').bind(owner).first();
+  const test=last?{status:last.status==='running'&&last.lease_until<=Date.now()?'interrupted':last.status,result:last.result_json?JSON.parse(last.result_json):null}:null;
   return json({configured:backupConfigured(env),connected:Boolean(connection?.refreshToken),folder:BACKUP_FOLDER,
-   updatedAt:connection?row.updated_at:null,automaticBackup:false});
+   updatedAt:connection?row.updated_at:null,automaticBackup:false,test});
  }
  if(request.method!=='POST')throw new RelayError(405,'Backup setup requires POST.','backup');
  if(action==='onedrive/connect'){
@@ -367,6 +524,7 @@ async function backupRoute(request,url,env,fetcher) {
   await env.DB.prepare('DELETE FROM archive_onedrive_connection WHERE owner_id = ?').bind(owner).run();
   return json({configured:backupConfigured(env),connected:false,folder:BACKUP_FOLDER,automaticBackup:false});
  }
+ if(action==='upload-test')return runOneoffTest(request,owner,env,fetcher);
  if(action==='source-test'){
   const active=await session(request,env);
   const data=await body(request);

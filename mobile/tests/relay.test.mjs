@@ -1,4 +1,4 @@
-import{test}from'node:test';import assert from'node:assert/strict';import{relayFetch}from'../worker/index.js';
+import{test}from'node:test';import assert from'node:assert/strict';import{relayFetch,inspectTestMp4}from'../worker/index.js';
 const env={NVR_ORIGIN:'http://nvr.example:1002',NVR_SESSION_SECRET:'ab'.repeat(32),NVR_RTMP_PORT:'1001'};
 function req(path,{method='GET',body,session,user='owner',origin='https://app.example'}={}){return new Request('https://app.example'+path,{method,headers:{...(user?{'oai-authenticated-user-id':user}:{}),Origin:origin,...(session?{'X-NVR-Session':session}:{}),...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})})}
 const apiResponse=value=>new Response(JSON.stringify([{code:0,value}]),{headers:{'Content-Type':'application/json'}});
@@ -241,12 +241,27 @@ test('aborting a live request cancels the upstream body after response headers',
 });
 
 function fakeBackupDb(){
- const rows=new Map();
- return {rows,prepare(sql){return {bind(...args){return {
-  async first(){return rows.get(args[0])||null;},
-  async run(){if(sql.startsWith('INSERT'))rows.set(args[0],{encrypted_connection:args[1],updated_at:args[2]});
+ const rows=new Map(),tests=new Map();
+ return {rows,tests,prepare(sql){return {bind(...args){return {
+  async first(){return (sql.includes('archive_oneoff_test')?tests:rows).get(args[0])||null;},
+  async run(){
+   let changes=1;
+   if(sql.startsWith('INSERT INTO archive_oneoff_test')){
+    const [owner,job,expiry,updated,now]=args;
+    if(tests.get(owner)?.lease_until>now)changes=0;
+    else tests.set(owner,{job_id:job,lease_until:expiry,status:'running',updated_at:updated,result_json:null});
+   }else if(sql.startsWith('UPDATE archive_oneoff_test')){
+    const [status,result,updated,owner,job]=args;
+    if(tests.get(owner)?.job_id!==job)changes=0;
+    else tests.set(owner,{job_id:job,lease_until:0,status,updated_at:updated,result_json:result});
+   }else if(sql.startsWith('UPDATE archive_onedrive_connection')){
+    const [encrypted,updated,owner,old]=args;
+    if(rows.get(owner)?.encrypted_connection!==old)changes=0;
+    else rows.set(owner,{encrypted_connection:encrypted,updated_at:updated});
+   }else if(sql.startsWith('INSERT'))rows.set(args[0],{encrypted_connection:args[1],updated_at:args[2]});
    else if(sql.startsWith('DELETE'))rows.delete(args[0]);else throw Error('Unexpected SQL');
-   return {success:true};}
+   return {success:true,meta:{changes}};
+  }
  };}};}};
 }
 
@@ -255,7 +270,7 @@ const backupConfig=()=>({...env,DB:fakeBackupDb(),BACKUP_SEAL_KEY:'cd'.repeat(32
  ONEDRIVE_BACKUP_FOLDER_LINK:'https://1drv.ms/f/c/example/test'});
 const rcloneToken=JSON.stringify({access_token:'paste-access-token',refresh_token:'paste-refresh-token',token_type:'Bearer'});
 const sampleFolder={id:'cctv-folder',folder:{},name:'CCTV',parentReference:{driveId:'drive-id'}};
-function microsoftMock({driveType='personal',shareFolder=sampleFolder,pathFolder=sampleFolder,refreshError,shareStatus=200}={}){
+function microsoftMock({driveType='personal',shareFolder=sampleFolder,pathFolder=sampleFolder,refreshError,shareStatus=200,expectedRefresh='paste-refresh-token'}={}){
  return async(address,options)=>{
   const url=new URL(address);assert.equal(options.redirect,'error');
   if(url.hostname==='login.microsoftonline.com'){
@@ -263,7 +278,7 @@ function microsoftMock({driveType='personal',shareFolder=sampleFolder,pathFolder
    assert.equal(options.body.get('grant_type'),'refresh_token');
    assert.equal(options.body.get('client_id'),'01234567-89ab-cdef-0123-456789abcdef');
    assert.equal(options.body.get('client_secret'),'mock-shared-key');
-   assert.equal(options.body.get('refresh_token'),'paste-refresh-token');
+   assert.equal(options.body.get('refresh_token'),expectedRefresh);
    assert.equal(options.body.get('scope'),'https://graph.microsoft.com/Files.ReadWrite offline_access');
    return refreshError?Response.json({error:refreshError,error_description:'do not echo paste-refresh-token'},{status:400}):
     Response.json({access_token:'renewed-access-token',refresh_token:'rotated-refresh-token',expires_in:3600});
@@ -349,4 +364,97 @@ test('archive rejects time ranges outside the hour',async()=>{
  for(const path of ['/api/archive/clip?id=a1&offset=3590&duration=20','/api/archive/clip?id=a1&offset=0&duration=0']){
   const r=await relayFetch(req(path),archive,()=>{throw Error('Must not forward');});assert.equal(r.status,400);
  }
+});
+
+
+// Synthetic MP4 boxes test metadata inspection without user video or external tools.
+function mp4Box(type,...parts){const payload=Buffer.concat(parts);const header=Buffer.alloc(8);header.writeUInt32BE(payload.length+8);header.write(type,4,'ascii');return Buffer.concat([header,payload]);}
+function tinyMp4({seconds=30,width=3840,height=2160,codec='hvc1'}={}){
+ const mdhd=Buffer.alloc(24);mdhd.writeUInt32BE(90000,12);mdhd.writeUInt32BE(seconds*90000,16);
+ const hdlr=Buffer.alloc(12);hdlr.write('vide',8,'ascii');
+ const entry=Buffer.alloc(78);entry.writeUInt16BE(width,24);entry.writeUInt16BE(height,26);
+ const stsd=Buffer.alloc(8);stsd.writeUInt32BE(1,4);
+ const stts=Buffer.alloc(16);stts.writeUInt32BE(1,4);stts.writeUInt32BE(seconds*25,8);stts.writeUInt32BE(3600,12);
+ return mp4Concat(mp4Box('ftyp',Buffer.from('isom0000')),mp4Box('mdat',Buffer.from('synthetic video payload')),mp4Box('moov',mp4Box('trak',mp4Box('mdia',mp4Box('mdhd',mdhd),mp4Box('hdlr',hdlr),mp4Box('minf',mp4Box('stbl',mp4Box('stsd',stsd,mp4Box(codec,entry)),mp4Box('stts',stts)))))));
+}
+const mp4Concat=(...parts)=>Buffer.concat(parts);
+test('MP4 metadata reports the actual video track, not configured encoder resolution',()=>{
+ assert.deepEqual(inspectTestMp4(tinyMp4()),{width:3840,height:2160,duration:30,codec:'H.265',fps:25});
+ assert.deepEqual(inspectTestMp4(tinyMp4({width:2560,height:1440,codec:'avc1'})),{width:2560,height:1440,duration:30,codec:'H.264',fps:25});
+ assert.throws(()=>inspectTestMp4(tinyMp4({seconds:3600})));
+ assert.throws(()=>inspectTestMp4(tinyMp4().subarray(0,-1)));
+});
+async function connectedConfig(){
+ const config=backupConfig();
+ const r=await relayFetch(req('/api/backup/onedrive/connect',{method:'POST',body:{token:rcloneToken}}),config,microsoftMock());
+ assert.equal(r.status,200);
+ return config;
+}
+const testBody={channel:0,date:'2026-12-13',time:'12:00'};
+function shortClipMock({clip=tinyMp4(),fragment=true,shortNative=false,uploadSize,uploadStatus=201}={}){
+ let uploadCount=0,downloadCount=0;
+ const microsoft=microsoftMock({expectedRefresh:'rotated-refresh-token'});
+ const fetcher=async(address,options)=>{
+  const url=new URL(address);
+  if(url.hostname==='nvr.example'){
+   const c=url.searchParams.get('cmd');
+   if(c==='NvrDownload'){
+    const args=JSON.parse(options.body)[0].param.NvrDownload;
+    assert.equal(args.streamType,'main');assert.equal(args.channel,0);
+    assert.deepEqual(args.StartTime,{year:2026,mon:12,day:13,hour:12,min:0,sec:0});
+    assert.deepEqual(args.EndTime,{year:2026,mon:12,day:13,hour:12,min:0,sec:30});
+    return apiResponse({fileList:fragment?[{fileName:'fragment_test.mp4',fileSize:String(clip.byteLength)}]:[]});
+   }
+   if(c==='Search'){
+    const args=JSON.parse(options.body)[0].param.Search;assert.equal(args.streamType,'main');
+    return apiResponse({SearchResult:{File:[{name:'native',StartTime:{year:2026,mon:12,day:13,hour:12,min:0,sec:0},EndTime:{year:2026,mon:12,day:13,hour:shortNative?12:13,min:0,sec:shortNative?30:0}}]}});
+   }
+   assert.equal(c,'Download');assert.equal(url.searchParams.get('source'),fragment?'fragment_test.mp4':'native');downloadCount++;
+   return new Response(clip,{status:200,headers:{'Content-Type':'video/mp4','Content-Length':String(clip.byteLength)}});
+  }
+  if(url.hostname==='graph.microsoft.com'&&url.pathname.endsWith(':/content')){
+   uploadCount++;assert.equal(options.method,'PUT');assert.equal(options.redirect,'error');assert.equal(options.headers.Authorization,'Bearer renewed-access-token');
+   assert.ok(url.pathname.startsWith('/v1.0/me/drive/items/cctv-folder:/TEST-Camera-1-'));
+   assert.deepEqual(Buffer.from(options.body),clip);
+   const name=decodeURIComponent(url.pathname.split(':/')[1]);
+   return Response.json({id:'verified-upload-id',name,size:uploadSize??clip.byteLength,parentReference:{id:'cctv-folder'}},{status:uploadStatus});
+  }
+  return microsoft(address,options);
+ };
+ return {fetcher,counts:()=>({uploadCount,downloadCount})};
+}
+test('one-off upload verifies original Clear MP4 and OneDrive acknowledgement without enabling backup',async()=>{
+ const config=await connectedConfig(),session=await login();
+ const {fetcher,counts}=shortClipMock();
+ const r=await relayFetch(req('/api/backup/upload-test',{method:'POST',session,body:testBody}),config,fetcher);
+ assert.equal(r.status,200);const report=await r.json();
+ assert.equal(report.uploaded,true);assert.equal(report.width,3840);assert.equal(report.height,2160);assert.equal(report.codec,'H.265');assert.equal(report.duration,30);assert.equal(report.automaticBackup,false);
+ assert.match(report.fileName,/^TEST-Camera-1-/);assert.equal(report.fileBytes,tinyMp4().byteLength);
+ assert.deepEqual(counts(),{uploadCount:1,downloadCount:1});
+ const status=await relayFetch(req('/api/backup/status'),config,fetcher);const info=await status.json();assert.equal(info.test.status,'success');assert.equal(info.test.result.fileName,report.fileName);
+});
+test('one-off upload falls back only to a legitimately short original recording when fragment API unavailable',async()=>{
+ const config=await connectedConfig(),session=await login();
+ const {fetcher,counts}=shortClipMock({fragment:false,shortNative:true});
+ const r=await relayFetch(req('/api/backup/upload-test',{method:'POST',session,body:testBody}),config,fetcher);
+ assert.equal(r.status,200);assert.equal((await r.json()).source,'Original short NVR recording');assert.deepEqual(counts(),{uploadCount:1,downloadCount:1});
+});
+test('one-off upload never downloads a whole-hour native fallback or uploads invalid or overly long MP4',async()=>{
+ for(const options of [{fragment:false},{clip:tinyMp4({seconds:3600})},{clip:tinyMp4().subarray(0,-2)}]){
+  const config=await connectedConfig(),session=await login(),{fetcher,counts}=shortClipMock(options);
+  const r=await relayFetch(req('/api/backup/upload-test',{method:'POST',session,body:testBody}),config,fetcher);
+  assert.equal(r.status,422);assert.equal(counts().uploadCount,0);if(options.fragment===false)assert.equal(counts().downloadCount,0);
+  assert.equal(config.DB.tests.get('owner').status,'failed');
+ }
+});
+test('one-off test refuses concurrent test, missing session, disconnected OneDrive and incorrect upload sizes',async()=>{
+ const config=await connectedConfig(),session=await login(),{fetcher,counts}=shortClipMock({uploadSize:1});
+ const disconnected=await relayFetch(req('/api/backup/upload-test',{method:'POST',session,body:testBody}),backupConfig(),fetcher);
+ assert.equal(disconnected.status,409);
+ const noSession=await relayFetch(req('/api/backup/upload-test',{method:'POST',body:testBody}),config,fetcher);assert.equal(noSession.status,401);
+ config.DB.tests.set('owner',{lease_until:Date.now()+10000,status:'running'});
+ const locked=await relayFetch(req('/api/backup/upload-test',{method:'POST',session,body:testBody}),config,fetcher);assert.equal(locked.status,409);assert.equal(counts().uploadCount,0);
+ config.DB.tests.clear();
+ const wrong=await relayFetch(req('/api/backup/upload-test',{method:'POST',session,body:testBody}),config,fetcher);
+ assert.equal(wrong.status,502);assert.equal(config.DB.tests.get('owner').status,'failed');
 });

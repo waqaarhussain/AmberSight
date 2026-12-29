@@ -128,12 +128,56 @@ export function createArchiveBrowser(section, getNvr = () => ({})) {
 
   const backup = id => section.querySelector('#backup-' + id);
   const chosenChannels=new Set();
+  let oneDriveConnected=false;
+  let archiveConnector=null;
+  let uploadBusy=false;
+  let testRunning=false;
+  function renderArchiveStatus(){
+    if(archiveConnector?.configured){
+      element('provider').textContent=archiveConnector.provider;
+      element('connection-status').textContent='Archive connector configured.';
+      element('setup').hidden=true;
+    }else if(oneDriveConnected){
+      element('provider').textContent='OneDrive connected';
+      element('connection-status').textContent='OneDrive connected and CCTV folder verified. Automatic backup and archive browsing are not enabled.';
+      element('setup').hidden=true;
+    }else{
+      element('provider').textContent=archiveConnector?'Not connected':'Checking';
+      element('connection-status').textContent=archiveConnector?'No OneDrive or archive connector is connected.':'Checking cloud connection…';
+      element('setup').hidden=!archiveConnector;
+    }
+    element('browser').hidden=!archiveConnector?.configured;
+  }
+  function updateUploadButton(){
+    const {client}=getNvr();
+    backup('upload').disabled=uploadBusy||testRunning||!oneDriveConnected||!client?.isRelay||backup('upload-camera').value==='';
+    backup('disconnect').disabled=uploadBusy||testRunning;
+  }
+  function reportUpload(data){
+    if(!data)return;
+    const node=backup('upload-result');
+    if(data.uploaded){
+      const stats=[data.width+' × '+data.height,data.codec,data.fps?data.fps+' FPS':null,data.duration+' seconds',(data.fileBytes/1048576).toFixed(1)+' MiB'].filter(Boolean);
+      node.textContent='Uploaded and verified: '+stats.join(' · ')+' · '+data.folder+'/'+data.fileName;
+    }else if(data.error)node.textContent=data.error;
+  }
+  function showTestState(test){
+    testRunning=test?.status==='running';
+    if(testRunning&&!uploadBusy)backup('upload-result').textContent='Manual test is in progress. Check connection again in a moment.';
+    else if(test?.status==='interrupted')backup('upload-result').textContent='The previous test was interrupted. Check the CCTV folder before retrying.';
+    else if(test?.result&&!uploadBusy)reportUpload(test.result);
+    updateUploadButton();
+  }
   function setBackupStatus(data){
+    oneDriveConnected=Boolean(data.connected);
     backup('status').textContent=data.connected?'OneDrive connected':data.configured===false?'Setup unavailable':'Not connected';
     backup('connect').disabled=data.configured===false;
     backup('one-connect').hidden=Boolean(data.connected);
     backup('one-ready').hidden=!data.connected;
     if(data.connected)backup('folder').textContent=data.folder+' · automatic backup not enabled';
+    renderArchiveStatus();
+    if(Object.hasOwn(data,'test'))showTestState(data.test);
+    updateUploadButton();
   }
   async function backupApi(action, data){
     const r=await fetch('/api/backup/'+action,{
@@ -177,10 +221,17 @@ export function createArchiveBrowser(section, getNvr = () => ({})) {
   backup('date').value=[yesterday.getFullYear(),yesterday.getMonth()+1,yesterday.getDate()]
     .map((part,index)=>String(part).padStart(index===0?4:2,'0')).join('-');
   backup('date').max=backup('date').value;
+  backup('upload-date').value=backup('date').value;
+  backup('upload-date').max=backup('date').max;
+  backup('upload-camera').onchange=updateUploadButton;
   function renderBackupCameras(){
     const list=backup('cameras');list.replaceChildren();
     const {client,channels}=getNvr();
     backup('test').disabled=!client?.isRelay||!channels?.length;
+    const oldChoice=backup('upload-camera').value;
+    backup('upload-camera').replaceChildren(new Option('Select one camera',''),...(client?.isRelay?(channels||[]).map(cam=>new Option(cam.name||'Camera '+(cam.channel+1),String(cam.channel))):[]));
+    if((channels||[]).some(cam=>String(cam.channel)===oldChoice))backup('upload-camera').value=oldChoice;
+    updateUploadButton();
     if(!client?.isRelay||!channels?.length){list.textContent='Connect to your NVR using the hosted relay to select cameras.';return;}
     for(const cam of channels){
       const label=document.createElement('label');
@@ -209,22 +260,31 @@ export function createArchiveBrowser(section, getNvr = () => ({})) {
       }
     }finally{backup('test').disabled=false;}
   };
+  backup('upload').onclick=async()=>{
+    const {client}=getNvr();
+    const camera=backup('upload-camera').value,date=backup('upload-date').value,time=backup('upload-time').value;
+    if(!oneDriveConnected||uploadBusy||testRunning||!client?.isRelay||camera===''||!date||!time)return;
+    uploadBusy=true;updateUploadButton();
+    backup('upload-result').textContent='Requesting the existing 30-second Clear clip, checking its MP4 and uploading to OneDrive. This may take a few minutes; please keep this page open.';
+    try{
+      await client.ensureSession();
+      const report=await client.call('/api/backup/upload-test',{channel:Number(camera),date,time},240000);
+      reportUpload(report);
+    }catch(error){backup('upload-result').textContent=error.message+' Check connection for the latest test status before retrying.';}
+    finally{uploadBusy=false;await connectionStatus();updateUploadButton();}
+  };
   async function enter(force = false) {
     renderBackupCameras();
     void connectionStatus();
-    element('connection-status').textContent = 'Checking archive connection…';
+    renderArchiveStatus();
     try {
       const status = await load('status');
       if (!status) return;
-      element('provider').textContent = status.configured ? status.provider : 'Not connected';
-      element('connection-status').textContent = status.configured
-        ? 'Archive connector configured.' : 'No backup storage is connected.';
-      element('setup').hidden = status.configured;
-      element('browser').hidden = !status.configured;
+      archiveConnector=status;
+      renderArchiveStatus();
       if (status.configured && (force || lastDay !== day.value)) await search();
     } catch (error) {
-      element('provider').textContent = 'Unavailable';
-      element('connection-status').textContent = error.message;
+      if(!oneDriveConnected){element('provider').textContent = 'Unavailable';element('connection-status').textContent = error.message;}
     }
   }
 

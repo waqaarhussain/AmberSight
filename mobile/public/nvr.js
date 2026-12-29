@@ -45,11 +45,11 @@ function saveRemembered(value){
 
 export class RelayNvrClient{
  constructor(base,user,password,fetcher=globalThis.fetch.bind(globalThis)){this.base=base;this.user=user;this.password=password;this.fetcher=fetcher;this.token='';this.rtmpPort=1935;this.closed=false;this.controllers=new Set();this.isRelay=true;}
- async call(path, body){
+ async call(path, body, timeoutMs=30000){
   if(this.closed)throw new NvrError('cancelled','Connection closed.');
   const controller=new AbortController();
   this.controllers.add(controller);
-  const timer=setTimeout(()=>controller.abort(),30000);
+  const timer=setTimeout(()=>controller.abort(),timeoutMs);
   try{
    const response=await this.fetcher(path,{
     method:'POST',mode:'same-origin',credentials:'same-origin',cache:'no-store',

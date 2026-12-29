@@ -4,9 +4,9 @@
 </div><p id="video-state" role="status"></p><div class="mini-controls"><button id="hour-play" type="button" hidden>Pause</button><button id="hour-audio" type="button" hidden>Unmute</button><button id="hour-fullscreen" type="button" hidden>Fullscreen</button><button id="zoom-out" aria-label="Zoom picture out">−</button><span id="zoom">1×</span><button id="zoom-in" aria-label="Zoom picture in">＋</button><button id="reset">Reset picture</button></div></div></section><section id="cloud" class="tab" hidden>
   <div class="heading"><h1>Playback Cloud<span>.</span></h1><p>Browse backup footage by camera and hour.</p></div>
   <div class="panel" id="archive-connection">
-    <div class="panel-title"><h2>Archive connection</h2><span class="chip neutral" id="archive-provider">Checking</span></div>
+    <div class="panel-title"><h2>Cloud connection</h2><span class="chip neutral" id="archive-provider">Checking</span></div>
     <p id="archive-connection-status" role="status"></p>
-    <p id="archive-setup" class="small" hidden>Connect OneDrive, a NAS share (SMB or NFS), or an FTP archive through your recorder or storage connector.</p>
+    <p id="archive-setup" class="small" hidden>Connect your OneDrive below. A separate archive connector can also support NAS or FTP.</p>
     <button id="archive-refresh" type="button">Check connection</button>
   </div>
   <div class="panel archive-panel" id="backup-setup">
@@ -24,8 +24,14 @@
     <div id="backup-one-ready" hidden><p id="backup-folder"></p><button id="backup-disconnect" type="button">Disconnect OneDrive</button></div>
     <p id="backup-message" role="status"></p>
     <div class="divider"></div>
+    <h3>One-off test upload</h3>
+    <p class="small">Copy one 30-second Clear recording already on the NVR to CCTV. This does not start recording or enable automatic backups. The test checks actual MP4 resolution, codec and duration; it stops rather than uploading a large or incomplete file.</p>
+    <div class="archive-fields"><label>Camera <select id="backup-upload-camera"><option value="">Select one camera</option></select></label><label>Start time <input id="backup-upload-time" type="time" value="12:00"></label></div>
+    <div class="archive-fields"><label>Completed recording date <input id="backup-upload-date" type="date"></label><button id="backup-upload" class="primary" type="button" disabled>Upload one test clip</button></div>
+    <p id="backup-upload-result" role="status"></p>
+    <div class="divider"></div>
     <h3>Test original recording access</h3>
-    <p class="small">Select the cameras you want backed up. This test checks completed Clear recordings and byte-range access; it does not upload or delete footage.</p>
+    <p class="small">Select cameras to check completed Clear recordings and byte-range access. This separate check does not upload or delete footage.</p>
     <div id="backup-cameras"></div>
     <div class="archive-fields"><label>Completed recording date <input id="backup-date" type="date"></label><button id="backup-test" class="primary" type="button">Test selected cameras</button></div>
     <div id="backup-results" role="status"></div>

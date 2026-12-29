@@ -43,7 +43,7 @@ The connector contract consists of authenticated GET requests:
 
 The site proxies these responses behind its private sign-in and never exposes the connector secret to the browser. The clip endpoint accepts any valid selected time range within a recording (up to one hour); the external connector must implement the actual extraction.
 
-### OneDrive backup preflight (0.4.20)
+### OneDrive backup preflight (0.4.21)
 
 AmberSight uses the same rclone-compatible OAuth workflow as Key Vault and Monthly Budget. Open Playback Cloud, copy and run the canonical [Windows PowerShell helper](https://github.com/waqaarhussain/onedrive-backup/blob/main/scripts/onedrive-connect.ps1) pinned to rclone 1.76.1, sign in with the personal Microsoft account, and paste its newly issued JSON token into the masked field. No separate Entra app registration or Azure subscription is required for this connection. Never paste the token into chat; clear the clipboard after connecting.
 
@@ -53,7 +53,9 @@ The shared rclone OAuth application is not an independent Microsoft-supported Am
 
 The source test searches the NVR's main stream for a completed recording on a chosen earlier date, then checks a small HTTP byte range to confirm original MP4 access without re-encoding or uploading footage. The reported resolution, codec, frame rate and bitrate come from the current main-stream encoder settings; the sample does not independently inspect the entire historical MP4. Camera checkboxes select which sources to test, not active backup jobs.
 
-This is a preflight, not an active recorder or scheduled archive. No OneDrive upload, deletion, catalogue read or clip extraction is performed by the new connection. Automatic copying requires verifying real hardware range support and throughput, implementing a resumable upload and catalogue process, and testing scheduling, retention and lossless clip extraction before enabling it. The existing separately configured archive-connector path remains available.
+The explicit one-off upload test asks the NVR for an already recorded 30-second main-stream time range using NvrDownload, then downloads the returned MP4. On firmware that cannot serve a prepared fragment, it will only try an already-short original Clear recording at the selected time; it never falls back to copying a full hour. It limits the download to 40 MiB, validates the actual MP4 video-track dimensions, codec and duration (maximum 40 seconds), and puts exactly those bytes in the verified CCTV folder under a unique TEST filename. OneDrive must confirm the item ID, byte count, name and parent folder. The test does not change NVR recording settings, enable any camera, create schedules, prune or start a recorder. Transfer timeout or ambiguous completion is shown explicitly; check the folder before retrying. A short NVR-exported clip has different file boundaries from a complete original pack; no AmberSight transcoding is performed.
+
+This remains a preflight, not an active recorder or scheduled archive. Except for the explicit user-initiated test clip, no footage is uploaded, deleted, catalogued or extracted from OneDrive. Automatic copying requires verifying real hardware range support and throughput, implementing a resumable upload and catalogue process, and testing scheduling, retention and lossless clip extraction before enabling it. The existing separately configured archive-connector path remains available.
 
 ## Build and check
 

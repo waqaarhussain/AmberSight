@@ -25,7 +25,7 @@
     <p id="backup-message" role="status"></p>
     <div class="divider"></div>
     <h3>One-off test upload</h3>
-    <p class="small">Copy one 30-second Clear recording already on the NVR to CCTV. This does not start recording or enable automatic backups. The test checks actual MP4 resolution, codec and duration; it stops rather than uploading a large or incomplete file.</p>
+    <p class="small">Copy one 30-second Clear recording already on the NVR to CCTV. This does not start recording or enable automatic backups. The test tries a short original MP4 first, then a stored Clear playback sample (FLV) if required. It reads the actual video resolution, codec and duration, and never uploads a full hour.</p>
     <div class="archive-fields"><label>Camera <select id="backup-upload-camera"><option value="">Select one camera</option></select></label><label>Start time <input id="backup-upload-time" type="time" value="12:00"></label></div>
     <div class="archive-fields"><label>Completed recording date <input id="backup-upload-date" type="date"></label><button id="backup-upload" class="primary" type="button" disabled>Upload one test clip</button></div>
     <p id="backup-upload-result" role="status"></p>

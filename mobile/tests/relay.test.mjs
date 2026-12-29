@@ -1,4 +1,4 @@
-import{test}from'node:test';import assert from'node:assert/strict';import{relayFetch,inspectTestMp4}from'../worker/index.js';
+import{test}from'node:test';import assert from'node:assert/strict';import{relayFetch,inspectTestMp4,sampleRecordedFlv}from'../worker/index.js';
 const env={NVR_ORIGIN:'http://nvr.example:1002',NVR_SESSION_SECRET:'ab'.repeat(32),NVR_RTMP_PORT:'1001'};
 function req(path,{method='GET',body,session,user='owner',origin='https://app.example'}={}){return new Request('https://app.example'+path,{method,headers:{...(user?{'oai-authenticated-user-id':user}:{}),Origin:origin,...(session?{'X-NVR-Session':session}:{}),...(body?{'Content-Type':'application/json'}:{})},...(body?{body:JSON.stringify(body)}:{})})}
 const apiResponse=value=>new Response(JSON.stringify([{code:0,value}]),{headers:{'Content-Type':'application/json'}});
@@ -457,4 +457,57 @@ test('one-off test refuses concurrent test, missing session, disconnected OneDri
  config.DB.tests.clear();
  const wrong=await relayFetch(req('/api/backup/upload-test',{method:'POST',session,body:testBody}),config,fetcher);
  assert.equal(wrong.status,502);assert.equal(config.DB.tests.get('owner').status,'failed');
+});
+
+
+// Decoder configuration from a synthetic black 4K HEVC clip, reduced to its SPS.
+// Video tag payloads are synthetic markers; the real media path was also checked
+// separately with FFmpeg and ffprobe using generated AVC/HEVC streams.
+const hevcConfig=Buffer.from('AQFgAAAAkAAAAAAAlvAA/P34+AAADwGhAAEALEIBAQFgAAADAJAAAAMAAAMAlqAB4CACHFllZUpMLwFoCAAAAwAIAAADABhA','base64');
+function flvTag(body,ts){const head=Buffer.alloc(11);head[0]=9;head.writeUIntBE(body.length,1,3);head.writeUIntBE(ts&0xffffff,4,3);head[7]=ts>>>24;const end=Buffer.alloc(4);end.writeUInt32BE(11+body.length);return Buffer.concat([head,body,end]);}
+function syntheticFlv(legacy=false){
+ const tags=[Buffer.from([70,76,86,1,1,0,0,0,9,0,0,0,0])];
+ const config=legacy?Buffer.concat([Buffer.from([0x1c,0,0,0,0]),hevcConfig]):Buffer.concat([Buffer.from([0x90]),Buffer.from('hvc1'),hevcConfig]);
+ tags.push(flvTag(config,15000));
+ for(let i=0;i<40;i++){const key=i===0,head=legacy?Buffer.from([key?0x1c:0x2c,1,0,0,0]):Buffer.concat([Buffer.from([key?0x91:0xa1]),Buffer.from('hvc1'),Buffer.alloc(3)]);tags.push(flvTag(Buffer.concat([head,Buffer.from('encoded-frame-'+i)]),15000+i*1000));}
+ return Buffer.concat(tags);
+}
+test('recorded FLV sample verifies 4K HEVC SPS for both enhanced and legacy FLV, limits duration, keeps payload',async()=>{
+ for(const legacy of [false,true]){
+  const flv=syntheticFlv(legacy);
+  const clip=await sampleRecordedFlv(new Response(new ReadableStream({start(c){for(let i=0;i<flv.length;i+=7)c.enqueue(flv.subarray(i,i+7));c.close();}})),30);
+  assert.equal(clip.container,'flv');assert.deepEqual(clip.video,{width:3840,height:2160,codec:'H.265',duration:29,fps:1});
+  const b=Buffer.from(clip.bytes);
+  assert.ok(b.includes('encoded-frame-0'));assert.ok(b.includes('encoded-frame-29'));assert.ok(!b.includes('encoded-frame-30'));
+  assert.equal(b[0],70);
+ }
+ await assert.rejects(()=>sampleRecordedFlv(new Response('not an FLV file')));
+});
+test('manual test falls back to recorded Clear playback only for a known original file and uploads a verified small FLV',async()=>{
+ const config=await connectedConfig(),session=await login();
+ const emitted=syntheticFlv();let uploads=0,playbacks=0;
+ const microsoft=microsoftMock({expectedRefresh:'rotated-refresh-token'});
+ const fetcher=async(address,options)=>{
+  const url=new URL(address);
+  if(url.hostname==='nvr.example'){
+   const command=url.searchParams.get('cmd');
+   if(command==='NvrDownload')return apiResponse({fileList:[]});
+   if(command==='Search'){
+    const q=JSON.parse(options.body)[0].param.Search;
+    assert.equal(q.streamType,'main');assert.equal(q.StartTime.hour,0);assert.equal(q.EndTime.hour,23);
+    return apiResponse({SearchResult:{File:[{name:'a-native-hour',StartTime:{year:2026,mon:12,day:13,hour:11,min:45,sec:0},EndTime:{year:2026,mon:12,day:13,hour:12,min:45,sec:0}}]}});
+   }
+   assert.equal(command,'Playback');assert.equal(url.searchParams.get('type'),'0');assert.equal(url.searchParams.get('start'),'20261213114500');assert.equal(url.searchParams.get('seek'),'900');assert.equal(url.searchParams.get('token'),'upstream-token');playbacks++;
+   return new Response(emitted,{headers:{'Content-Type':'video/x-flv'}});
+  }
+  if(url.hostname==='graph.microsoft.com'&&url.pathname.endsWith(':/content')){
+   uploads++;assert.equal(options.headers['Content-Type'],'video/x-flv');
+   const b=Buffer.from(options.body);assert.ok(b.includes('encoded-frame-29'));assert.ok(!b.includes('encoded-frame-30'));assert.ok(b.length<emitted.length);
+   const name=decodeURIComponent(url.pathname.split(':/')[1]);assert.ok(name.endsWith('.flv'));
+   return Response.json({id:'verified-id',name,size:options.body.byteLength,parentReference:{id:'cctv-folder'}},{status:201});
+  }
+  return microsoft(address,options);
+ };
+ const r=await relayFetch(req('/api/backup/upload-test',{method:'POST',session,body:testBody}),config,fetcher);
+ assert.equal(r.status,200);const report=await r.json();assert.equal(report.uploaded,true);assert.equal(report.container,'flv');assert.equal(report.width,3840);assert.equal(report.height,2160);assert.equal(report.automaticBackup,false);assert.equal(uploads,1);assert.equal(playbacks,1);
 });

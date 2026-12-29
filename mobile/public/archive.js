@@ -157,8 +157,8 @@ export function createArchiveBrowser(section, getNvr = () => ({})) {
     if(!data)return;
     const node=backup('upload-result');
     if(data.uploaded){
-      const stats=[data.width+' × '+data.height,data.codec,data.fps?data.fps+' FPS':null,data.duration+' seconds',(data.fileBytes/1048576).toFixed(1)+' MiB'].filter(Boolean);
-      node.textContent='Uploaded and verified: '+stats.join(' · ')+' · '+data.folder+'/'+data.fileName;
+      const stats=[data.width+' × '+data.height,data.codec,data.fps?data.fps+' FPS':null,data.duration+' seconds',data.container?.toUpperCase(),(data.fileBytes/1048576).toFixed(1)+' MiB'].filter(Boolean);
+      node.textContent='Uploaded and verified: '+stats.join(' · ')+' · '+data.folder+'/'+data.fileName+(data.source?' · '+data.source:'');
     }else if(data.error)node.textContent=data.error;
   }
   function showTestState(test){
@@ -265,7 +265,7 @@ export function createArchiveBrowser(section, getNvr = () => ({})) {
     const camera=backup('upload-camera').value,date=backup('upload-date').value,time=backup('upload-time').value;
     if(!oneDriveConnected||uploadBusy||testRunning||!client?.isRelay||camera===''||!date||!time)return;
     uploadBusy=true;updateUploadButton();
-    backup('upload-result').textContent='Requesting the existing 30-second Clear clip, checking its MP4 and uploading to OneDrive. This may take a few minutes; please keep this page open.';
+    backup('upload-result').textContent='Requesting the existing 30-second Clear clip, checking the video and uploading to OneDrive. This may take a few minutes; please keep this page open.';
     try{
       await client.ensureSession();
       const report=await client.call('/api/backup/upload-test',{channel:Number(camera),date,time},240000);

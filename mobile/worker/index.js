@@ -425,7 +425,161 @@ async function boundedTestDownload(env,token,file,fetcher,signal){
  }catch(e){if(e instanceof RelayError)throw e;throw new RelayError(502,'Could not finish the short NVR clip download. No upload was made.','backup-test');}
  finally{clearTimeout(timer);signal?.removeEventListener('abort',abort);reader?.releaseLock();}
 }
-async function getOneoffClip(env,token,ch,window,fetcher,signal){
+// Parse the SPS carried in an AVC/HEVC configuration tag. Dimensions come from
+// the recorded bitstream, not the current encoder configuration or script metadata.
+function spsBits(nal,header){
+ const rbsp=[];let zeros=0;
+ for(let i=header;i<nal.length;i++){const b=nal[i];if(zeros>=2&&b===3){zeros=0;continue;}rbsp.push(b);zeros=b===0?zeros+1:0;}
+ let bit=0;
+ const take=n=>{if(n<0||bit+n>rbsp.length*8||n>32)throw Error('Invalid SPS');let v=0;while(n--){v=v*2+((rbsp[bit>>3]>>(7-(bit&7)))&1);bit++;}return v;};
+ const skip=n=>{if(bit+n>rbsp.length*8)throw Error('Invalid SPS');bit+=n;};
+ const ue=()=>{let z=0;while(take(1)===0){if(++z>30)throw Error('Invalid SPS');}return 2**z-1+take(z);};
+ const se=()=>{const v=ue();return v&1?(v+1)/2:-v/2;};
+ return {take,skip,ue,se};
+}
+function avcDimensions(nal){
+ const {take,skip,ue,se}=spsBits(nal,1);
+ const profile=take(8);skip(16);ue();let chroma=1,separate=0;
+ if([100,110,122,244,44,83,86,118,128,138,139,134,135].includes(profile)){
+  chroma=ue();if(chroma===3)separate=take(1);ue();ue();skip(1);
+  if(take(1))for(let i=0;i<(chroma===3?12:8);i++)if(take(1)){
+   let last=8,next=8;for(let j=0;j<(i<6?16:64);j++){if(next!==0)next=(last+se()+256)%256;last=next===0?last:next;}
+  }
+ }
+ ue();const poc=ue();if(poc===0)ue();else if(poc===1){skip(1);se();se();const n=ue();if(n>255)throw Error('Invalid SPS');for(let i=0;i<n;i++)se();}
+ ue();skip(1);const wm=ue()+1,hm=ue()+1,frame=take(1);if(!frame)skip(1);skip(1);
+ let w=wm*16,h=(2-frame)*hm*16;
+ if(take(1)){
+  const c=separate?0:chroma,unitX=c===1||c===2?2:1,unitY=(c===1?2:1)*(2-frame);
+  w-=(ue()+ue())*unitX;h-=(ue()+ue())*unitY;
+ }
+ return {width:w,height:h};
+}
+function hevcDimensions(nal){
+ const {take,skip,ue}=spsBits(nal,2);
+ skip(4);const layers=take(3);skip(1);skip(96);
+ const profiles=[],levels=[];for(let i=0;i<layers;i++){profiles.push(take(1));levels.push(take(1));}
+ if(layers)skip((8-layers)*2);for(let i=0;i<layers;i++){if(profiles[i])skip(88);if(levels[i])skip(8);}
+ ue();const chroma=ue();const separate=chroma===3?take(1):0;
+ let width=ue(),height=ue();
+ if(take(1)){const c=separate?0:chroma;const sx=c===1||c===2?2:1,sy=c===1?2:1;width-=(ue()+ue())*sx;height-=(ue()+ue())*sy;}
+ return {width,height};
+}
+function configDimensions(config,codec){
+ let dimensions;
+ if(codec==='H.264'){
+  if(config.length<8||config[0]!==1)throw Error('Invalid AVC configuration');
+  const count=config[5]&31;let at=6;
+  for(let i=0;i<count;i++){if(at+2>config.length)throw Error('Invalid AVC SPS');const n=config[at]*256+config[at+1];at+=2;if(!n||at+n>config.length)throw Error('Invalid AVC SPS');if((config[at]&31)===7){dimensions=avcDimensions(config.subarray(at,at+n));break;}at+=n;}
+ }else{
+  if(config.length<23||config[0]!==1)throw Error('Invalid HEVC configuration');
+  let at=23;const arrays=config[22];
+  for(let a=0;a<arrays;a++){
+   if(at+3>config.length)throw Error('Invalid HEVC SPS');const type=config[at]&63,count=config[at+1]*256+config[at+2];at+=3;
+   for(let i=0;i<count;i++){if(at+2>config.length)throw Error('Invalid HEVC SPS');const n=config[at]*256+config[at+1];at+=2;if(!n||at+n>config.length)throw Error('Invalid HEVC SPS');if(type===33){dimensions=hevcDimensions(config.subarray(at,at+n));break;}at+=n;}
+   if(dimensions)break;
+  }
+ }
+ if(!dimensions||!Number.isInteger(dimensions.width)||!Number.isInteger(dimensions.height)||dimensions.width<64||dimensions.height<64||dimensions.width>8192||dimensions.height>8192)throw Error('No valid coded dimensions');
+ return dimensions;
+}
+function flvVideo(body){
+ if(body.length<5)return null;
+ const first=body[0],enhanced=Boolean(first&128),frameType=(first>>4)&7;
+ if(enhanced){
+  const fourcc=String.fromCharCode(...body.subarray(1,5)),codec=fourcc==='hvc1'||fourcc==='hev1'?'H.265':fourcc==='avc1'?'H.264':null;
+  if(!codec)return null;const packet=first&15;return{codec,config:packet===0,frame:packet===1||packet===3,key:frameType===1,configBytes:body.subarray(5)};
+ }
+ const id=first&15,codec=id===7?'H.264':id===12?'H.265':null;
+ if(!codec)return null;const packet=body[1];return{codec,config:packet===0,frame:packet===1,key:frameType===1,configBytes:body.subarray(5)};
+}
+// Save a valid short FLV from the already-recorded main stream. Only complete
+// tags are retained. Encoded video/audio payloads remain byte-identical; the
+// clip's timestamp origin and script metadata are adjusted/omitted.
+export async function sampleRecordedFlv(response,seconds=TEST_SECONDS,signal){
+ if(!response.ok||!response.body){await response.body?.cancel();throw Error('Recorded playback returned no video');}
+ const reader=response.body.getReader(),output=new Uint8Array(TEST_MAX_BYTES);
+ const abort=()=>{void reader.cancel();};
+ if(signal?.aborted)abort();else signal?.addEventListener('abort',abort,{once:true});
+ const timer=setTimeout(abort,90000);
+ let pending=new Uint8Array(0),offset=0,header=false,started=false,base=0,videoLast=0,frames=0,videoConfig,audioConfig,video,flags=1,stopped=false,parsedBytes=0;
+ const u24=(b,i)=>b[i]*65536+b[i+1]*256+b[i+2];
+ const u32=(b,i)=>b[i]*16777216+b[i+1]*65536+b[i+2]*256+b[i+3];
+ function writeTag(tag,ts){
+  if(offset+tag.length>output.length)throw Error('Recorded test exceeds 40 MiB');
+  output.set(tag,offset);const t=Math.max(0,ts);
+  output[offset+4]=(t>>>16)&255;output[offset+5]=(t>>>8)&255;output[offset+6]=t&255;output[offset+7]=(t>>>24)&255;
+  offset+=tag.length;
+ }
+ try{
+  while(!stopped){
+   const p=await reader.read();if(p.done)break;
+   if(pending.length+p.value.length>8*1024*1024)throw Error('Oversized FLV tag');
+   const joined=new Uint8Array(pending.length+p.value.length);joined.set(pending);joined.set(p.value,pending.length);pending=joined;
+   let at=0;
+   if(!header){
+    if(pending.length<13)continue;
+    if(pending[0]!==70||pending[1]!==76||pending[2]!==86||pending[3]!==1)throw Error('Recorded playback is not FLV');
+    const h=u32(pending,5);if(h<9||h>1024)throw Error('Invalid FLV header');if(pending.length<h+4)continue;
+    flags=pending[4]&5;at=h+4;header=true;
+   }
+   while(pending.length-at>=11){
+    const size=u24(pending,at+1),tagLen=11+size+4;if(size>4*1024*1024)throw Error('Oversized FLV video tag');if(pending.length-at<tagLen)break;
+    if(u32(pending,at+11+size)!==11+size)throw Error('Invalid FLV tag boundary');
+    const tag=pending.subarray(at,at+tagLen),kind=tag[0]&31,ts=u24(tag,4)+tag[7]*16777216,body=tag.subarray(11,11+size);
+    at+=tagLen;parsedBytes+=tagLen;if(parsedBytes>TEST_MAX_BYTES+4*1024*1024)throw Error('Recorded stream exceeds test limit before completion');
+    if(kind===9){
+     const packet=flvVideo(body);if(!packet)continue;
+     if(packet.config){
+      const dims=configDimensions(packet.configBytes,packet.codec);
+      if(started&&(dims.width!==video.width||dims.height!==video.height||packet.codec!==video.codec))throw Error('Recorded video format changed');
+      video={...dims,codec:packet.codec};videoConfig=tag.slice();if(started)writeTag(tag,ts-base);continue;
+     }
+     if(!packet.frame||!videoConfig)continue;
+     if(!started){
+      if(!packet.key)continue;
+      base=ts;started=true;output.set([70,76,86,1,flags|1,0,0,0,9,0,0,0,0]);offset=13;
+      writeTag(videoConfig,0);if(audioConfig)writeTag(audioConfig,0);
+     }
+     if(ts<base)continue;
+     if(ts-base>=seconds*1000){stopped=true;break;}
+     videoLast=ts-base;frames++;writeTag(tag,videoLast);
+    }else if(kind===8&&body.length){
+     if((body[0]>>4)===10&&body[1]===0){audioConfig=tag.slice();if(started)writeTag(tag,Math.max(0,ts-base));}
+     else if(started&&ts>=base&&ts-base<seconds*1000)writeTag(tag,ts-base);
+    }
+   }
+   pending=pending.slice(at);
+  }
+  if(signal?.aborted)throw Error('Cancelled');
+  if(!started||!video||frames<2||videoLast<1000)throw Error('No complete short recorded video sample');
+  const fps=(frames-1)*1000/videoLast;
+  return {bytes:output.subarray(0,offset),video:{...video,duration:Math.round(videoLast/10)/100,fps:Number.isFinite(fps)?Math.round(fps*100)/100:null},container:'flv',source:'Recorded Clear playback (FLV; encoded video unchanged)'};
+ }finally{clearTimeout(timer);signal?.removeEventListener('abort',abort);await reader.cancel().catch(()=>{});reader.releaseLock();}
+}
+async function tryRecordedPlayback(env,active,ch,window,file,fetcher,signal){
+ const start=recordingClock(file.StartTime),stamp=Object.values(clockParts(start)).map((x,i)=>String(x).padStart(i===0?4:2,'0')).join('');
+ const offset=Math.max(0,Math.floor((window.start-start)/1000));
+ const cgi=new URL('/cgi-bin/api.cgi',origin(env));cgi.search=new URLSearchParams({cmd:'Playback',channel:String(ch),start:stamp,type:'0',seek:String(offset),playbackTime:stamp,token:active.token});
+ const flv=new URL('/flv',origin(env));flv.search=new URLSearchParams({port:String(Number(env.NVR_RTMP_PORT)||1935),app:'bcs',stream:'playback.bcs',channel:String(ch),type:'0',start:stamp,seek:String(offset),token:active.token});
+ const failures=[];
+ const variants=[['CGI Playback',cgi],['FLV Playback',flv]];
+ if(typeof file.name==='string'&&file.name.length<=1024){const native=new URL(flv);native.searchParams.set('start',file.name);variants.push(['Native-file playback',native]);}
+ for(const [label,url] of variants){
+  if(signal?.aborted)break;
+  try{
+   const response=await upstream(url.toString(),{headers:{Accept:'video/x-flv,application/octet-stream,*/*'},signal},fetcher,20000);
+   if(!response.ok){failures.push(label+' HTTP '+response.status);await response.body?.cancel();continue;}
+   return await sampleRecordedFlv(response,TEST_SECONDS,signal);
+  }catch(e){
+   const safe=/^(Recorded playback is not FLV|Invalid FLV header|Invalid FLV tag boundary|Invalid SPS|Invalid AVC configuration|Invalid HEVC configuration|Invalid AVC SPS|Invalid HEVC SPS|No valid coded dimensions|No complete short recorded video sample|Oversized FLV tag|Oversized FLV video tag|Recorded video format changed|Recorded stream exceeds test limit before completion|Recorded test exceeds 40 MiB|Cancelled)$/;
+   failures.push(label+': '+(safe.test(e?.message||'')?e.message:e instanceof RelayError?'NVR relay unavailable':'No usable video'));
+  }
+ }
+ throw new RelayError(422,'Stored Clear recording found, but no usable playback sample. '+failures.join('; ')+'. No upload was made.','backup-test');
+}
+async function getOneoffClip(env,active,ch,window,fetcher,signal){
+ const token=active.token;
  let fragment,fragmentError;
  try{
   const native=await command(env,'NvrDownload',{NvrDownload:{channel:ch,streamType:'main',StartTime:window.StartTime,EndTime:window.EndTime}},token,fetcher,30000);
@@ -435,23 +589,28 @@ async function getOneoffClip(env,token,ch,window,fetcher,signal){
   if(fragment){
    const bytes=await boundedTestDownload(env,token,fragment,fetcher,signal);
    const video=inspectTestMp4(bytes);
-   return {bytes,video,source:'NVR time-range export'};
+   return {bytes,video,container:'mp4',source:'NVR time-range export'};
   }
  }catch(e){fragmentError=e;}
  if(signal?.aborted)throw new RelayError(499,'Test cancelled. No upload was made.','backup-test');
  // Some firmware cannot download its own fragment names. Only fall back to
  // an already-short native recording touching the requested time, never an hour.
  let files=[];
- try{const result=await command(env,'Search',{Search:{channel:ch,onlyStatus:0,streamType:'main',StartTime:window.StartTime,EndTime:window.EndTime}},token,fetcher);files=result.SearchResult?.File||[];}catch{}
+ try{const result=await command(env,'Search',{Search:{channel:ch,onlyStatus:0,streamType:'main',StartTime:{...window.StartTime,hour:0,min:0,sec:0},EndTime:{...window.StartTime,hour:23,min:59,sec:59}}},token,fetcher);files=result.SearchResult?.File||[];}catch{}
  const selected=Array.isArray(files)?files.find(f=>{
   try{const a=recordingClock(f.StartTime),b=recordingClock(f.EndTime),duration=(b-a)/1000;return typeof f.name==='string'&&f.name.length<=1024&&a<window.end&&b>window.start&&duration>0&&duration<=TEST_SECONDS+10;}catch{return false;}
  }):null;
  if(selected){
   const bytes=await boundedTestDownload(env,token,{name:selected.name},fetcher,signal);
-  try{return {bytes,video:inspectTestMp4(bytes),source:'Original short NVR recording'};}
+  try{return {bytes,video:inspectTestMp4(bytes),container:'mp4',source:'Original short NVR recording'};}
   catch{throw new RelayError(422,'The downloaded MP4 was incomplete, unsupported or longer than the test limit. No upload was made.','backup-test');}
  }
- throw new RelayError(422,fragmentError?'The NVR did not return a usable short Clear MP4, and no small original recording exists at that time. No upload was made.':'No short Clear recording was available at that time. No upload was made.','backup-test');
+ const recorded=Array.isArray(files)?files.find(f=>{try{return Boolean(f.name)&&recordingClock(f.StartTime)<=window.start&&recordingClock(f.EndTime)>window.start;}catch{return false;}}):null;
+ if(recorded){
+  return tryRecordedPlayback(env,active,ch,window,recorded,fetcher,signal);
+ }
+ const reason=fragmentError instanceof RelayError?fragmentError.message.replace(' No upload was made.',''):'NVR did not provide a short export.';
+ throw new RelayError(422,reason+' No original Clear recording covering the requested time was found. No upload was made.','backup-test');
 }
 async function runOneoffTest(request,owner,env,fetcher){
  requireBackupConfig(env);
@@ -468,7 +627,7 @@ async function runOneoffTest(request,owner,env,fetcher){
  async function finish(status,value){await env.DB.prepare('UPDATE archive_oneoff_test SET status=?,result_json=?,lease_until=0,updated_at=? WHERE owner_id=? AND job_id=?').bind(status,JSON.stringify(value),Date.now(),owner,job).run();}
  try{
   const began=Date.now();
-  const clip=await getOneoffClip(env,active.token,ch,window,fetcher,request.signal);
+  const clip=await getOneoffClip(env,active,ch,window,fetcher,request.signal);
   const nvrElapsedMs=Math.max(1,Date.now()-began);
   const renewed=await refreshMicrosoft(env,connection.refreshToken,fetcher);
   // Save rotated token before further Graph calls. Never restore a disconnected
@@ -478,16 +637,16 @@ async function runOneoffTest(request,owner,env,fetcher){
   if(!changed.success||changed.meta?.changes!==1)throw new RelayError(409,'OneDrive connection changed during the test. Retry after checking the connection.','backup-test');
   const folder=await resolveBackupFolder(env,renewed.accessToken,fetcher);
   if(folder.driveId.toLowerCase()!==connection.driveId.toLowerCase()||folder.folderId!==connection.folderId)throw new RelayError(409,'The verified CCTV destination changed. Reconnect OneDrive; no upload was made.','backup-test');
-  const name='TEST-Camera-'+(ch+1)+'-'+data.date+'-'+data.time.replace(':','')+'-'+job+'.mp4';
+  const name='TEST-Camera-'+(ch+1)+'-'+data.date+'-'+data.time.replace(':','')+'-'+job+'.'+clip.container;
   const path='me/drive/items/'+encodeURIComponent(folder.folderId)+':/'+encodeURIComponent(name)+':/content';
   const check=await env.DB.prepare('SELECT encrypted_connection, updated_at FROM archive_onedrive_connection WHERE owner_id = ?').bind(owner).first();
   if(check?.encrypted_connection!==encrypted||request.signal?.aborted)throw new RelayError(409,'Connection changed or test cancelled. No upload was made.','backup-test');
   const uploadStart=Date.now();
-  const result=await fetcher(GRAPH+path,{method:'PUT',headers:{Authorization:'Bearer '+renewed.accessToken,'Content-Type':'video/mp4'},body:clip.bytes,redirect:'error',signal:AbortSignal.timeout(90000)});
+  const result=await fetcher(GRAPH+path,{method:'PUT',headers:{Authorization:'Bearer '+renewed.accessToken,'Content-Type':clip.container==='flv'?'video/x-flv':'video/mp4'},body:clip.bytes,redirect:'error',signal:AbortSignal.timeout(90000)});
   const uploaded=await microsoftJson(result);
   if(!result.ok||typeof uploaded.id!=='string'||uploaded.name!==name||Number(uploaded.size)!==clip.bytes.byteLength||uploaded.parentReference?.id!==folder.folderId)
    throw new RelayError(502,'OneDrive did not confirm the complete test file. Check the CCTV folder before retrying.','backup-test');
-  const report={uploaded:true,fileName:name,folder:BACKUP_FOLDER,channel:ch,date:data.date,time:data.time,source:clip.source,...clip.video,fileBytes:clip.bytes.byteLength,nvrElapsedMs,uploadElapsedMs:Math.max(1,Date.now()-uploadStart),automaticBackup:false};
+  const report={uploaded:true,fileName:name,folder:BACKUP_FOLDER,channel:ch,date:data.date,time:data.time,source:clip.source,container:clip.container,...clip.video,fileBytes:clip.bytes.byteLength,nvrElapsedMs,uploadElapsedMs:Math.max(1,Date.now()-uploadStart),automaticBackup:false};
   await finish('success',report);
   return json(report);
  }catch(error){
